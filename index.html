@@ -137,6 +137,14 @@ body{margin:0}
 </head>
 <body>
 <div class="login" id="login" hidden>
+  <form class="login-card" id="formPass" hidden>
+    <h1>مشاريعي</h1>
+    <p class="hint" style="font-size:14px">اكتب كلمة المرور اللي قفلت فيها مفتاحك.</p>
+    <input id="passIn" type="password" autocomplete="current-password" placeholder="كلمة المرور" aria-label="كلمة المرور" required>
+    <div class="login-err" id="passErr"></div>
+    <button class="btn primary" type="submit" id="btnPass" style="justify-content:center">دخول</button>
+    <button class="btn" type="button" id="btnUseToken" style="justify-content:center">الدخول بالمفتاح بدلاً منها</button>
+  </form>
   <form class="login-card" id="formLogin">
     <h1>مشاريعي</h1>
     <p class="hint" style="font-size:14px">سجّل دخولك بمفتاح GitHub عشان تظهر مشاريعك. المفتاح يُحفظ في هذا المتصفح فقط، وما يُرسل إلا لـ GitHub.</p>
@@ -249,6 +257,15 @@ body{margin:0}
     <label class="check"><input type="checkbox" id="setArchived"> تضمين المستودعات المعطّلة</label>
     <label class="f">المظهر<select id="setTheme"><option value="">تلقائي</option><option value="light">فاتح</option><option value="dark">داكن</option></select></label>
     <p class="hint">المشاريع تُقرأ من GitHub مباشرة كل ما فتحت الصفحة، وتعديلاتك محفوظة في Gist سري على حسابك وتظهر على كل أجهزتك.</p>
+    <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
+      <legend style="padding:0 6px;font-weight:600">مفتاح GitHub</legend>
+      <div class="actions"><button type="button" class="btn sm" id="btnCopyKey">نسخ المفتاح</button><span class="hint" id="copyMsg"></span></div>
+      <p class="hint" id="lockState">احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.</p>
+      <input id="lockPass" type="password" autocomplete="new-password" placeholder="كلمة مرور قوية (12 حرف أو أكثر)" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
+      <input id="lockPass2" type="password" autocomplete="new-password" placeholder="أعد كتابة كلمة المرور" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
+      <div class="actions"><button type="button" class="btn sm primary" id="btnLock">قفل المفتاح بكلمة المرور</button><button type="button" class="btn sm danger" id="btnUnlockDel" hidden>حذف المفتاح المقفول</button></div>
+      <div class="hint" id="lockMsg"></div>
+    </fieldset>
     <div class="actions">
       <button type="button" class="btn sm" id="btnImport">استيراد نسخة احتياطية</button>
       <button type="button" class="btn sm" id="btnExport">تنزيل نسخة احتياطية</button>
@@ -680,7 +697,7 @@ $("#formType").onsubmit = e => {
 /* ---------- Settings ---------- */
 $("#btnSettings").onclick = () => {
   const s = state.settings; $("#setForks").checked = s.includeForks; $("#setArchived").checked = s.includeArchived; $("#setTheme").value = s.theme||"";
-  $("#dlgSettings").showModal();
+  $("#dlgSettings").showModal(); $("#lockMsg").textContent = ""; refreshLockState();
 };
 $("#setCancel").onclick = () => $("#dlgSettings").close();
 $("#formSettings").onsubmit = e => {
@@ -726,8 +743,89 @@ function logout(msg){
 }
 $("#btnLogout").onclick = () => logout("");
 
+
+/* ---------- Password-locked key (encrypted, stored in a public gist) ---------- */
+const LOCK_FILE = "my-projects-key.enc.json";
+const SITE_OWNER = (location.hostname.endsWith(".github.io") ? location.hostname.split(".")[0] : "") || OWNER;
+const b64 = u => btoa(String.fromCharCode(...new Uint8Array(u)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function deriveKey(pass, salt, iter){
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name:"PBKDF2", salt, iterations:iter, hash:"SHA-256" }, base, { name:"AES-GCM", length:256 }, false, ["encrypt","decrypt"]);
+}
+async function lockToken(pass, tok){
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 600000;
+  const c = await crypto.subtle.encrypt({ name:"AES-GCM", iv }, await deriveKey(pass, salt, iter), new TextEncoder().encode(tok));
+  return { v:1, kdf:"PBKDF2-SHA256", iter, salt:b64(salt), iv:b64(iv), data:b64(c) };
+}
+async function unlockToken(pass, box){
+  const k = await deriveKey(pass, unb64(box.salt), box.iter);
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name:"AES-GCM", iv:unb64(box.iv) }, k, unb64(box.data)));
+}
+async function findLockGist(){
+  if (!SITE_OWNER) return null;
+  const r = await fetch(`https://api.github.com/users/${SITE_OWNER}/gists?per_page=100`, { headers:{ "Accept":"application/vnd.github+json" } });
+  if (!r.ok) return null;
+  const g = (await r.json()).find(x => x.files && x.files[LOCK_FILE]);
+  if (!g) return null;
+  const raw = await fetch(g.files[LOCK_FILE].raw_url);
+  return raw.ok ? { id:g.id, box: await raw.json() } : null;
+}
+let lockInfo = null;
+async function refreshLockState(){
+  try{ lockInfo = await findLockGist(); }catch{ lockInfo = null; }
+  $("#btnUnlockDel").hidden = !lockInfo;
+  $("#lockState").textContent = lockInfo
+    ? "مفتاحك محفوظ مشفّراً، وتقدر تدخل من أي جهاز بكلمة المرور. تقدر تغيّر كلمة المرور بكتابة وحدة جديدة تحت."
+    : "احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.";
+}
+$("#btnCopyKey").onclick = async () => {
+  try{ await navigator.clipboard.writeText(token); $("#copyMsg").textContent = "تم النسخ."; }
+  catch{ $("#copyMsg").textContent = "ما قدرت أنسخ تلقائياً."; }
+  setTimeout(() => $("#copyMsg").textContent = "", 3000);
+};
+$("#btnLock").onclick = async () => {
+  const p1 = $("#lockPass").value, p2 = $("#lockPass2").value;
+  if (p1.length < 12) return $("#lockMsg").textContent = "كلمة المرور لازم تكون 12 حرف أو أكثر.";
+  if (p1 !== p2) return $("#lockMsg").textContent = "كلمتا المرور مو متطابقتين.";
+  $("#btnLock").disabled = true; $("#lockMsg").textContent = "جارٍ التشفير والحفظ…";
+  try{
+    const box = await lockToken(p1, token);
+    const body = JSON.stringify({ description:"my-projects: encrypted key", files:{ [LOCK_FILE]:{ content: JSON.stringify(box) } } });
+    if (lockInfo) await gh(`/gists/${lockInfo.id}`, { method:"PATCH", body });
+    else await gh("/gists", { method:"POST", body: JSON.stringify(Object.assign(JSON.parse(body), { public:true })) });
+    $("#lockPass").value = $("#lockPass2").value = "";
+    $("#lockMsg").textContent = "تم. الحين تقدر تدخل من أي جهاز بكلمة المرور.";
+    await refreshLockState();
+  }catch(e){ $("#lockMsg").textContent = "ما قدرت أحفظ: " + e.message; }
+  $("#btnLock").disabled = false;
+};
+$("#btnUnlockDel").onclick = async () => {
+  if (!lockInfo) return;
+  try{ await gh(`/gists/${lockInfo.id}`, { method:"DELETE" }); $("#lockMsg").textContent = "انحذف المفتاح المقفول."; await refreshLockState(); }
+  catch(e){ $("#lockMsg").textContent = "ما قدرت أحذف: " + e.message; }
+};
+$("#btnUseToken").onclick = () => { $("#formPass").hidden = true; $("#formLogin").hidden = false; };
+$("#formPass").onsubmit = async e => {
+  e.preventDefault();
+  if (!lockInfo) return;
+  $("#btnPass").disabled = true; $("#passErr").textContent = "جارٍ فك التشفير…";
+  try{
+    const t = await unlockToken($("#passIn").value, lockInfo.box);
+    token = t; const me = await gh("/user");
+    OWNER = me.login; LS.set("pd.login", OWNER); LS.set("pd.token", token);
+    $("#passIn").value = ""; $("#passErr").textContent = "";
+    await start();
+  }catch(err){ token = ""; $("#passErr").textContent = err && err.status ? err.message : "كلمة المرور غلط."; }
+  $("#btnPass").disabled = false;
+};
+
 /* ---------- Login & boot ---------- */
-function showLogin(msg){ $("#app").hidden = true; $("#login").hidden = false; $("#loginErr").textContent = msg; $("#tokenIn").value = ""; }
+function showLogin(msg){
+  $("#app").hidden = true; $("#login").hidden = false; $("#loginErr").textContent = msg; $("#tokenIn").value = "";
+  $("#formPass").hidden = true; $("#formLogin").hidden = false;
+  findLockGist().then(info => { lockInfo = info; if (info && !msg){ $("#formLogin").hidden = true; $("#formPass").hidden = false; $("#passIn").focus(); } }).catch(() => {});
+}
 async function start(){
   $("#login").hidden = true; $("#app").hidden = false;
   normalize(); lastSavedJson = null; render();
