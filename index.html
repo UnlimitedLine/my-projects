@@ -259,7 +259,8 @@ body{margin:0}
     <p class="hint">المشاريع تُقرأ من GitHub مباشرة كل ما فتحت الصفحة، وتعديلاتك محفوظة في Gist سري على حسابك وتظهر على كل أجهزتك.</p>
     <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
       <legend style="padding:0 6px;font-weight:600">مفتاح GitHub</legend>
-      <div class="actions"><button type="button" class="btn sm" id="btnCopyKey">نسخ المفتاح</button><span class="hint" id="copyMsg"></span></div>
+      <div class="actions"><input id="copyPass" type="password" autocomplete="off" placeholder="كلمة المرور لنسخ المفتاح" style="flex:1;min-width:0;border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)"><button type="button" class="btn sm" id="btnCopyKey" disabled>نسخ المفتاح</button></div>
+      <div class="hint" id="copyMsg"></div>
       <p class="hint" id="lockState">احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.</p>
       <input id="lockPass" type="password" autocomplete="new-password" placeholder="كلمة مرور قوية (8 أحرف أو أكثر)" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
       <input id="lockPass2" type="password" autocomplete="new-password" placeholder="أعد كتابة كلمة المرور" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
@@ -775,14 +776,23 @@ let lockInfo = null;
 async function refreshLockState(){
   try{ lockInfo = await findLockGist(); }catch{ lockInfo = null; }
   $("#btnUnlockDel").hidden = !lockInfo;
+  $("#copyPass").disabled = !lockInfo; $("#copyPass").placeholder = lockInfo ? "كلمة المرور لنسخ المفتاح" : "اقفل المفتاح بكلمة مرور أول عشان تقدر تنسخه";
+  $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8;
   $("#lockState").textContent = lockInfo
     ? "مفتاحك محفوظ مشفّراً، وتقدر تدخل من أي جهاز بكلمة المرور. تقدر تغيّر كلمة المرور بكتابة وحدة جديدة تحت."
     : "احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.";
 }
+$("#copyPass").oninput = () => { $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8; };
 $("#btnCopyKey").onclick = async () => {
-  try{ await navigator.clipboard.writeText(token); $("#copyMsg").textContent = "تم النسخ."; }
-  catch{ $("#copyMsg").textContent = "ما قدرت أنسخ تلقائياً."; }
-  setTimeout(() => $("#copyMsg").textContent = "", 3000);
+  if (!lockInfo) return;
+  $("#btnCopyKey").disabled = true; $("#copyMsg").textContent = "جارٍ التحقق…";
+  try{
+    const t = await unlockToken($("#copyPass").value, lockInfo.box);
+    try{ await navigator.clipboard.writeText(t); $("#copyMsg").textContent = "تم نسخ المفتاح."; }
+    catch{ $("#copyMsg").textContent = "ما قدرت أنسخ تلقائياً."; }
+    $("#copyPass").value = "";
+  }catch{ $("#copyMsg").textContent = "كلمة المرور غلط."; $("#btnCopyKey").disabled = false; }
+  setTimeout(() => $("#copyMsg").textContent = "", 4000);
 };
 $("#btnLock").onclick = async () => {
   const p1 = $("#lockPass").value, p2 = $("#lockPass2").value;
