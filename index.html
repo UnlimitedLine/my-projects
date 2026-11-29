@@ -90,6 +90,7 @@ dialog.modal::backdrop{background:var(--backdrop)}
 .sheet-in{display:flex;flex-direction:column;height:100%}
 .sheet-h{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:16px 20px;border-bottom:1px solid var(--line);padding-top:max(16px,env(safe-area-inset-top,0px))}
 .sheet-h h2{margin:0;font-size:18px}
+.draft-note{font-size:12px;color:#b26b00;margin-top:3px}
 .sheet-b{flex:1;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:18px}
 .sheet-f{display:flex;justify-content:space-between;gap:8px;padding:12px 20px;border-top:1px solid var(--line);padding-bottom:max(12px,env(safe-area-inset-bottom,0px))}
 .sec{display:flex;flex-direction:column;gap:10px}
@@ -215,7 +216,7 @@ body{margin:0}
 <dialog class="sheet" id="sheet">
   <form class="sheet-in" id="formProject">
     <div class="sheet-h">
-      <h2 id="sheetTitle">مشروع</h2>
+      <div><h2 id="sheetTitle">مشروع</h2><div class="draft-note" id="draftNote" hidden>✎ تعديلات غير محفوظة. اضغط «حفظ» لتثبيتها أو «إلغاء» لتجاهلها.</div></div>
       <button type="button" class="btn ghost sm" id="btnClose" aria-label="إغلاق">✕</button>
     </div>
     <div class="sheet-b">
@@ -595,7 +596,7 @@ function render(){
         return `<div class="cell" data-plat="${esc(pl.id)}">${ver}${age}</div>`;
       }).join("")}</td>`;
     }).join("");
-    return `<tr data-id="${esc(p.id)}" tabindex="0"><td class="proj"><div class="pcell"><span class="pname">${esc(p.name)}${p.hidden?'<span class="tag">مخفي</span>':""}</span>${p.desc?`<span class="pmeta">${esc(p.desc)}</span>`:""}<span class="pmeta">${meta}</span></div></td><td class="kind"><div class="kcell">${kindsOf(p).length ? kindsOf(p).map(k => `<span class="kbadge">${esc(k)}</span>`).join("") : '<span class="none">—</span>'}</div></td>${cells}</tr>`;
+    return `<tr data-id="${esc(p.id)}" tabindex="0"><td class="proj"><div class="pcell"><span class="pname">${esc(p.name)}${p.hidden?'<span class="tag">مخفي</span>':""}${drafts[p.id]?'<span class="tag" style="color:#b26b00;border-color:#b26b00">مسودة</span>':""}</span>${p.desc?`<span class="pmeta">${esc(p.desc)}</span>`:""}<span class="pmeta">${meta}</span></div></td><td class="kind"><div class="kcell">${kindsOf(p).length ? kindsOf(p).map(k => `<span class="kbadge">${esc(k)}</span>`).join("") : '<span class="none">—</span>'}</div></td>${cells}</tr>`;
   }).join("");
   $("#board").innerHTML = `<table>${head}<tbody>${rows}</tbody></table>`;
 }
@@ -653,8 +654,14 @@ function readPlats(){
     return { id:c.dataset.id, type, repo:g("repo"), manualVersion:g("manualVersion"), manualDate:g("manualDate"), label:g("label"), link:g("link") };
   });
 }
+// unsaved edits kept per project when the sheet is closed without pressing «حفظ»
+let drafts = LS.get("pd.drafts", {}) || {};
+const draftKey = p => p ? p.id : "__new";
+function storeDrafts(){ LS.set("pd.drafts", drafts); }
 function openProject(p, focusPlat){
-  editing = p ? clone(p) : { id:uid(), name:"", desc:"", url:"", repos:[], platforms:[], hidden:false, manual:true };
+  const d = drafts[draftKey(p)];
+  editing = d ? clone(d) : p ? clone(p) : { id:uid(), name:"", desc:"", url:"", repos:[], platforms:[], hidden:false, manual:true };
+  $("#draftNote").hidden = !d;
   $("#sheetTitle").textContent = p ? "تفاصيل المشروع" : "مشروع جديد";
   $("#fName").value = editing.name; $("#fDesc").value = editing.desc; kindManual = !!editing.kindManual; $("#fKindIn").value = kindManual ? (editing.kind || "") : kindsOf(editing).join(", "); updateKindUI();
   $("#kindList").innerHTML = [...new Set(allKinds().concat(KIND_SUGGEST))].map(k => `<option value="${esc(k)}">`).join(""); $("#fUrl").value = editing.url; $("#btnHide").textContent = editing.hidden ? "إظهار المشروع" : "إخفاء المشروع";
@@ -705,14 +712,38 @@ $("#platChecks").addEventListener("click", e => {
   if (!e.target.closest("#btnNewType")) return;
   openTypeDialog(key => { refreshTypeSelects(); if (key) addPlatCard(key); renderPlatChecks(); });
 });
-$("#btnClose").onclick = $("#btnCancel").onclick = () => $("#sheet").close();
+$("#btnCancel").onclick = () => { dropDraft(); $("#sheet").close(); render(); };
 $("#btnHide").onclick = () => {
   const idx = state.projects.findIndex(x => x.id === editing.id);
   if (idx >= 0){ state.projects[idx].hidden = !state.projects[idx].hidden; save(); }
   $("#sheet").close(); render();
 };
+function collectForm(){
+  const p = clone(editing);
+  p.name = $("#fName").value.trim(); p.desc = $("#fDesc").value.trim(); p.kindManual = kindManual; p.kind = parseKinds($("#fKindIn").value).join(", "); p.url = $("#fUrl").value.trim();
+  p.repos = [...document.querySelectorAll("#repoChecks input:checked")].map(i => i.value);
+  p.platforms = readPlats();
+  return p;
+}
+// clicking outside the sheet, Esc or ✕ closes it and keeps what you typed as a draft until you press «حفظ»
+function closeKeepDraft(){
+  const existing = state.projects.find(x => x.id === editing.id);
+  const cur = collectForm(), key = draftKey(existing);
+  const base = existing ? clone(existing) : { name:"", desc:"", url:"", repos:[], platforms:[] };
+  const changed = JSON.stringify([cur.name,cur.desc,cur.url,cur.kind,cur.repos,cur.platforms.map(x => [x.type,x.repo,x.manualVersion,x.manualDate,x.label||"",x.link||""])])
+    !== JSON.stringify([base.name||"",base.desc||"",base.url||"",existing ? (existing.kindManual ? existing.kind||"" : cur.kind) : cur.kind,base.repos,base.platforms.map(x => [x.type,x.repo||"",x.manualVersion||"",x.manualDate||"",x.label||"",x.link||""])]);
+  if (changed) drafts[key] = cur; else delete drafts[key];
+  storeDrafts(); $("#sheet").close(); render();
+}
+function dropDraft(){ const existing = state.projects.find(x => x.id === editing.id); delete drafts[draftKey(existing)]; storeDrafts(); }
+let sheetDownOutside = false;
+$("#sheet").addEventListener("mousedown", e => { sheetDownOutside = e.target === $("#sheet"); });
+$("#sheet").addEventListener("click", e => { if (e.target === $("#sheet") && sheetDownOutside) closeKeepDraft(); sheetDownOutside = false; });
+$("#sheet").addEventListener("cancel", e => { e.preventDefault(); closeKeepDraft(); });
+$("#btnClose").onclick = closeKeepDraft;
 $("#formProject").onsubmit = e => {
   e.preventDefault();
+  dropDraft();
   const p = editing;
   p.name = $("#fName").value.trim() || "بدون اسم"; p.desc = $("#fDesc").value.trim(); p.kindManual = kindManual; p.kind = parseKinds($("#fKindIn").value).join(", "); p.url = $("#fUrl").value.trim();
   p.repos = [...document.querySelectorAll("#repoChecks input:checked")].map(i => i.value);
@@ -782,7 +813,7 @@ $("#fileImport").onchange = async e => {
   }catch{ notice = "الملف غير صالح."; render(); }
 };
 function logout(msg){
-  LS.del("pd.token"); LS.del("pd.gist"); LS.del("pd.state"); LS.del("pd.cache2"); LS.del("pd.releases"); LS.del("pd.login");
+  LS.del("pd.token"); LS.del("pd.gist"); LS.del("pd.state"); LS.del("pd.cache2"); LS.del("pd.releases"); LS.del("pd.login"); LS.del("pd.drafts"); drafts = {};
   token = ""; gistId = ""; state = clone(DEFAULT_STATE); cache = { repos:{}, syncedAt:null }; releaseData = {};
   syncing = false;
   if ($("#dlgSettings").open) $("#dlgSettings").close();
