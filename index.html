@@ -261,7 +261,7 @@ body{margin:0}
       <legend style="padding:0 6px;font-weight:600">مفتاح GitHub</legend>
       <div class="actions"><button type="button" class="btn sm" id="btnCopyKey">نسخ المفتاح</button><span class="hint" id="copyMsg"></span></div>
       <p class="hint" id="lockState">احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.</p>
-      <input id="lockPass" type="password" autocomplete="new-password" placeholder="كلمة مرور قوية (12 حرف أو أكثر)" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
+      <input id="lockPass" type="password" autocomplete="new-password" placeholder="كلمة مرور قوية (8 أحرف أو أكثر)" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
       <input id="lockPass2" type="password" autocomplete="new-password" placeholder="أعد كتابة كلمة المرور" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
       <div class="actions"><button type="button" class="btn sm primary" id="btnLock">قفل المفتاح بكلمة المرور</button><button type="button" class="btn sm danger" id="btnUnlockDel" hidden>حذف المفتاح المقفول</button></div>
       <div class="hint" id="lockMsg"></div>
@@ -786,7 +786,7 @@ $("#btnCopyKey").onclick = async () => {
 };
 $("#btnLock").onclick = async () => {
   const p1 = $("#lockPass").value, p2 = $("#lockPass2").value;
-  if (p1.length < 12) return $("#lockMsg").textContent = "كلمة المرور لازم تكون 12 حرف أو أكثر.";
+  if (p1.length < 8) return $("#lockMsg").textContent = "كلمة المرور لازم تكون 8 أحرف أو أكثر.";
   if (p1 !== p2) return $("#lockMsg").textContent = "كلمتا المرور مو متطابقتين.";
   $("#btnLock").disabled = true; $("#lockMsg").textContent = "جارٍ التشفير والحفظ…";
   try{
