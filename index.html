@@ -466,13 +466,15 @@ function matches(type, rel){
   const t = typeInfo(type), tk = tokens(rel.tag + " " + rel.name);
   return t.kw.some(k => tk.includes(k)) || (rel.assets||[]).some(a => t.ext.some(e => a.toLowerCase().endsWith(e)));
 }
+// "latest", "nightly" and similar rolling tags aren't version numbers: use the release name if it has one, else leave it for the manual version
+const relVersion = r => [r.tag, r.name].map(x => (x||"").trim()).find(x => /\d/.test(x) && !/^(latest|nightly|stable|beta|alpha|dev|release)$/i.test(x)) || "";
 function resolvePlatform(project, plat){
   let best = null;
   const consider = c => { if (c && c.date && (!best || new Date(c.date) > new Date(best.date))) best = c; };
   const repos = plat.repo ? [plat.repo] : project.repos;
   for (const full of repos){
     for (const r of ((releaseData[full]||{}).releases||[])){
-      if (plat.repo || matches(plat.type, r)) consider({ date:r.date, version:r.tag, source:"إصدار على GitHub" });
+      if (plat.repo || matches(plat.type, r)) consider({ date:r.date, version:relVersion(r), source:"إصدار على GitHub" });
     }
   }
   if (!best && plat.repo){
