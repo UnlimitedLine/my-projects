@@ -467,7 +467,7 @@ function matches(type, rel){
   return t.kw.some(k => tk.includes(k)) || (rel.assets||[]).some(a => t.ext.some(e => a.toLowerCase().endsWith(e)));
 }
 // "latest", "nightly" and similar rolling tags aren't version numbers: use the release name if it has one, else leave it for the manual version
-const relVersion = r => [r.tag, r.name].map(x => (x||"").trim()).find(x => /\d/.test(x) && !/^(latest|nightly|stable|beta|alpha|dev|release)$/i.test(x)) || "";
+const relVersion = r => { for (const x of [r.tag, r.name]){ const m = (x||"").match(/\d+(?:\.\d+)+(?:[+-][0-9A-Za-z.]+)?|\b\d+\b/); if (m) return m[0]; } return ""; };
 function resolvePlatform(project, plat){
   let best = null;
   const consider = c => { if (c && c.date && (!best || new Date(c.date) > new Date(best.date))) best = c; };
