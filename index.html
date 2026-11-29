@@ -292,13 +292,17 @@ body{margin:0}
         </div>
         <div class="key-msg" id="copyMsg"></div>
       </div>
-      <div class="key-step">
+      <div class="key-step" id="changeBar" hidden>
+        <button type="button" class="btn" id="btnShowChange" style="justify-content:center">تغيير كلمة المرور</button>
+      </div>
+      <div class="key-step" id="lockStep">
         <div class="key-h" id="lockHead">قفل المفتاح بكلمة مرور</div>
+        <label class="key-l" id="oldPassL" hidden>كلمة المرور الحالية<input class="key-in" id="oldPass" type="password" autocomplete="current-password" placeholder="اكتب كلمة المرور الحالية"></label>
         <label class="key-l">كلمة المرور الجديدة<input class="key-in" id="lockPass" type="password" autocomplete="new-password" placeholder="8 أحرف أو أكثر"></label>
         <label class="key-l">تأكيد كلمة المرور<input class="key-in" id="lockPass2" type="password" autocomplete="new-password" placeholder="اكتبها مرة ثانية"></label>
-        <button type="button" class="btn primary" id="btnLock" style="justify-content:center">قفل المفتاح</button>
-        <div class="key-msg" id="lockMsg"></div>
+        <div class="key-row"><button type="button" class="btn primary" id="btnLock" style="flex:1;justify-content:center">قفل المفتاح</button><button type="button" class="btn" id="btnCancelChange" hidden>إلغاء</button></div>
       </div>
+      <div class="key-msg" id="lockMsg" style="padding:10px 14px;border-bottom:1px solid var(--line)"></div>
       <button type="button" class="key-del" id="btnUnlockDel" hidden>حذف المفتاح المقفول من GitHub</button>
     </section>
     <div class="actions">
@@ -816,10 +820,20 @@ async function refreshLockState(){
   $("#keyTitle").textContent = lockInfo ? "مفتاح GitHub مقفول بكلمة مرور" : "مفتاح GitHub غير مقفول";
   $("#lockState").textContent = lockInfo ? "تقدر تدخل من أي جهاز بكلمة المرور بس." : "اقفله بكلمة مرور عشان تدخل من أي جهاز بكلمة المرور بس، وتقدر تنسخه وقت ما تحتاج.";
   $("#copyStep").hidden = !lockInfo;
+  showChange(false);
   $("#lockHead").textContent = lockInfo ? "تغيير كلمة المرور" : "قفل المفتاح بكلمة مرور";
   $("#btnLock").textContent = lockInfo ? "حفظ كلمة المرور الجديدة" : "قفل المفتاح";
   $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8;
 }
+function showChange(open){
+  const locked = !!lockInfo;
+  $("#changeBar").hidden = !locked || open;
+  $("#lockStep").hidden = locked && !open;
+  $("#oldPassL").hidden = !locked; $("#btnCancelChange").hidden = !locked;
+  if (!open){ $("#oldPass").value = $("#lockPass").value = $("#lockPass2").value = ""; }
+}
+$("#btnShowChange").onclick = () => { showChange(true); msg("#lockMsg",""); $("#oldPass").focus(); };
+$("#btnCancelChange").onclick = () => { showChange(false); msg("#lockMsg",""); };
 $("#copyPass").oninput = () => { $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8; };
 $("#btnCopyKey").onclick = async () => {
   if (!lockInfo) return;
@@ -836,15 +850,22 @@ $("#btnLock").onclick = async () => {
   const p1 = $("#lockPass").value, p2 = $("#lockPass2").value;
   if (p1.length < 8) return msg("#lockMsg","كلمة المرور لازم تكون 8 أحرف أو أكثر.","err");
   if (p1 !== p2) return msg("#lockMsg","كلمتا المرور مو متطابقتين.","err");
-  $("#btnLock").disabled = true; msg("#lockMsg","جارٍ التشفير والحفظ…");
+  $("#btnLock").disabled = true; msg("#lockMsg", lockInfo ? "جارٍ التحقق من كلمة المرور الحالية…" : "جارٍ التشفير والحفظ…");
   try{
+    if (lockInfo){
+      try{ await unlockToken($("#oldPass").value, lockInfo.box); }
+      catch{ $("#btnLock").disabled = false; return msg("#lockMsg","كلمة المرور الحالية غلط.","err"); }
+      if ($("#oldPass").value === p1){ $("#btnLock").disabled = false; return msg("#lockMsg","كلمة المرور الجديدة نفس القديمة.","err"); }
+      msg("#lockMsg","جارٍ التشفير والحفظ…");
+    }
     const box = await lockToken(p1, token);
     const body = JSON.stringify({ description:"my-projects: encrypted key", files:{ [LOCK_FILE]:{ content: JSON.stringify(box) } } });
     if (lockInfo) await gh(`/gists/${lockInfo.id}`, { method:"PATCH", body });
     else await gh("/gists", { method:"POST", body: JSON.stringify(Object.assign(JSON.parse(body), { public:true })) });
     $("#lockPass").value = $("#lockPass2").value = "";
-    msg("#lockMsg","تم ✓ الحين تقدر تدخل من أي جهاز بكلمة المرور.","ok");
+    const wasLocked = !!lockInfo;
     await refreshLockState();
+    msg("#lockMsg", wasLocked ? "تم تغيير كلمة المرور ✓" : "تم ✓ الحين تقدر تدخل من أي جهاز بكلمة المرور.","ok");
   }catch(e){ msg("#lockMsg","ما قدرت أحفظ: " + e.message,"err"); }
   $("#btnLock").disabled = false;
 };
