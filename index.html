@@ -132,6 +132,25 @@ body{margin:0}
 .login-card h1{font-size:24px}
 .login-card ol{margin:0;padding-inline-start:20px;display:flex;flex-direction:column;gap:6px;font-size:14px}
 .login-card input{border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:10px 12px;color:var(--ink);width:100%;direction:ltr}
+.keybox{border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.key-status{display:flex;gap:12px;align-items:center;padding:12px 14px;background:var(--surface-2);border-bottom:1px solid var(--line)}
+.keybox.locked .key-status{background:var(--accent-soft)}
+.key-ico{font-size:22px;line-height:1}
+.key-title{font-weight:700}
+.key-sub{font-size:13px;color:var(--muted);margin-top:2px}
+.key-step{padding:12px 14px;display:flex;flex-direction:column;gap:8px;border-bottom:1px solid var(--line)}
+.key-step[hidden]{display:none}
+.key-h{font-weight:600;font-size:14px}
+.key-row{display:flex;gap:8px}
+.key-l{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
+.key-in{flex:1;min-width:0;border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:9px 11px;color:var(--ink);font:inherit}
+.key-in:disabled{opacity:.5}
+.key-msg{font-size:13px;min-height:0}
+.key-msg:empty{display:none}
+.key-msg.err{color:var(--danger)}
+.key-msg.ok{color:var(--accent)}
+.key-del{background:none;border:0;color:var(--danger);font:inherit;font-size:13px;padding:10px 14px;text-align:start;cursor:pointer}
+.key-del:hover{text-decoration:underline}
 .login-err{color:var(--danger);font-size:13px;min-height:1em}
 </style>
 </head>
@@ -257,16 +276,31 @@ body{margin:0}
     <label class="check"><input type="checkbox" id="setArchived"> تضمين المستودعات المعطّلة</label>
     <label class="f">المظهر<select id="setTheme"><option value="">تلقائي</option><option value="light">فاتح</option><option value="dark">داكن</option></select></label>
     <p class="hint">المشاريع تُقرأ من GitHub مباشرة كل ما فتحت الصفحة، وتعديلاتك محفوظة في Gist سري على حسابك وتظهر على كل أجهزتك.</p>
-    <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
-      <legend style="padding:0 6px;font-weight:600">مفتاح GitHub</legend>
-      <div class="actions"><input id="copyPass" type="password" autocomplete="off" placeholder="كلمة المرور لنسخ المفتاح" style="flex:1;min-width:0;border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)"><button type="button" class="btn sm" id="btnCopyKey" disabled>نسخ المفتاح</button></div>
-      <div class="hint" id="copyMsg"></div>
-      <p class="hint" id="lockState">احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.</p>
-      <input id="lockPass" type="password" autocomplete="new-password" placeholder="كلمة مرور قوية (8 أحرف أو أكثر)" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
-      <input id="lockPass2" type="password" autocomplete="new-password" placeholder="أعد كتابة كلمة المرور" style="border:1px solid var(--line);background:var(--bg);border-radius:9px;padding:8px 10px;color:var(--ink)">
-      <div class="actions"><button type="button" class="btn sm primary" id="btnLock">قفل المفتاح بكلمة المرور</button><button type="button" class="btn sm danger" id="btnUnlockDel" hidden>حذف المفتاح المقفول</button></div>
-      <div class="hint" id="lockMsg"></div>
-    </fieldset>
+    <section class="keybox" aria-labelledby="keyTitle">
+      <div class="key-status">
+        <span class="key-ico" id="keyIco" aria-hidden="true">🔓</span>
+        <div>
+          <div class="key-title" id="keyTitle">مفتاح GitHub غير مقفول</div>
+          <div class="key-sub" id="lockState">اقفله بكلمة مرور عشان تدخل من أي جهاز بكلمة المرور بس.</div>
+        </div>
+      </div>
+      <div class="key-step" id="copyStep">
+        <div class="key-h">نسخ المفتاح</div>
+        <div class="key-row">
+          <input class="key-in" id="copyPass" type="password" autocomplete="off" placeholder="اكتب كلمة المرور">
+          <button type="button" class="btn sm" id="btnCopyKey" disabled>نسخ</button>
+        </div>
+        <div class="key-msg" id="copyMsg"></div>
+      </div>
+      <div class="key-step">
+        <div class="key-h" id="lockHead">قفل المفتاح بكلمة مرور</div>
+        <label class="key-l">كلمة المرور الجديدة<input class="key-in" id="lockPass" type="password" autocomplete="new-password" placeholder="8 أحرف أو أكثر"></label>
+        <label class="key-l">تأكيد كلمة المرور<input class="key-in" id="lockPass2" type="password" autocomplete="new-password" placeholder="اكتبها مرة ثانية"></label>
+        <button type="button" class="btn primary" id="btnLock" style="justify-content:center">قفل المفتاح</button>
+        <div class="key-msg" id="lockMsg"></div>
+      </div>
+      <button type="button" class="key-del" id="btnUnlockDel" hidden>حذف المفتاح المقفول من GitHub</button>
+    </section>
     <div class="actions">
       <button type="button" class="btn sm" id="btnImport">استيراد نسخة احتياطية</button>
       <button type="button" class="btn sm" id="btnExport">تنزيل نسخة احتياطية</button>
@@ -698,7 +732,7 @@ $("#formType").onsubmit = e => {
 /* ---------- Settings ---------- */
 $("#btnSettings").onclick = () => {
   const s = state.settings; $("#setForks").checked = s.includeForks; $("#setArchived").checked = s.includeArchived; $("#setTheme").value = s.theme||"";
-  $("#dlgSettings").showModal(); $("#lockMsg").textContent = ""; refreshLockState();
+  $("#dlgSettings").showModal(); msg("#lockMsg",""); msg("#copyMsg",""); delArmed = false; $("#btnUnlockDel").textContent = "حذف المفتاح المقفول من GitHub"; refreshLockState();
 };
 $("#setCancel").onclick = () => $("#dlgSettings").close();
 $("#formSettings").onsubmit = e => {
@@ -772,48 +806,54 @@ async function findLockGist(){
   const raw = await fetch(g.files[LOCK_FILE].raw_url);
   return raw.ok ? { id:g.id, box: await raw.json() } : null;
 }
-let lockInfo = null;
+let lockInfo = null, delArmed = false;
+function msg(sel, text, kind){ const el = $(sel); el.textContent = text; el.className = "key-msg" + (kind ? " " + kind : ""); }
 async function refreshLockState(){
   try{ lockInfo = await findLockGist(); }catch{ lockInfo = null; }
   $("#btnUnlockDel").hidden = !lockInfo;
-  $("#copyPass").disabled = !lockInfo; $("#copyPass").placeholder = lockInfo ? "كلمة المرور لنسخ المفتاح" : "اقفل المفتاح بكلمة مرور أول عشان تقدر تنسخه";
+  document.querySelector(".keybox").classList.toggle("locked", !!lockInfo);
+  $("#keyIco").textContent = lockInfo ? "🔒" : "🔓";
+  $("#keyTitle").textContent = lockInfo ? "مفتاح GitHub مقفول بكلمة مرور" : "مفتاح GitHub غير مقفول";
+  $("#lockState").textContent = lockInfo ? "تقدر تدخل من أي جهاز بكلمة المرور بس." : "اقفله بكلمة مرور عشان تدخل من أي جهاز بكلمة المرور بس، وتقدر تنسخه وقت ما تحتاج.";
+  $("#copyStep").hidden = !lockInfo;
+  $("#lockHead").textContent = lockInfo ? "تغيير كلمة المرور" : "قفل المفتاح بكلمة مرور";
+  $("#btnLock").textContent = lockInfo ? "حفظ كلمة المرور الجديدة" : "قفل المفتاح";
   $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8;
-  $("#lockState").textContent = lockInfo
-    ? "مفتاحك محفوظ مشفّراً، وتقدر تدخل من أي جهاز بكلمة المرور. تقدر تغيّر كلمة المرور بكتابة وحدة جديدة تحت."
-    : "احفظ مفتاحك مشفّراً بكلمة مرور، وبعدها تدخل من أي جهاز بكلمة المرور بس.";
 }
 $("#copyPass").oninput = () => { $("#btnCopyKey").disabled = !lockInfo || $("#copyPass").value.length < 8; };
 $("#btnCopyKey").onclick = async () => {
   if (!lockInfo) return;
-  $("#btnCopyKey").disabled = true; $("#copyMsg").textContent = "جارٍ التحقق…";
+  $("#btnCopyKey").disabled = true; msg("#copyMsg","جارٍ التحقق…");
   try{
     const t = await unlockToken($("#copyPass").value, lockInfo.box);
-    try{ await navigator.clipboard.writeText(t); $("#copyMsg").textContent = "تم نسخ المفتاح."; }
-    catch{ $("#copyMsg").textContent = "ما قدرت أنسخ تلقائياً."; }
+    try{ await navigator.clipboard.writeText(t); msg("#copyMsg","تم نسخ المفتاح ✓","ok"); }
+    catch{ msg("#copyMsg","ما قدرت أنسخ تلقائياً.","err"); }
     $("#copyPass").value = "";
-  }catch{ $("#copyMsg").textContent = "كلمة المرور غلط."; $("#btnCopyKey").disabled = false; }
-  setTimeout(() => $("#copyMsg").textContent = "", 4000);
+  }catch{ msg("#copyMsg","كلمة المرور غلط.","err"); $("#btnCopyKey").disabled = false; }
+  setTimeout(() => msg("#copyMsg",""), 4000);
 };
 $("#btnLock").onclick = async () => {
   const p1 = $("#lockPass").value, p2 = $("#lockPass2").value;
-  if (p1.length < 8) return $("#lockMsg").textContent = "كلمة المرور لازم تكون 8 أحرف أو أكثر.";
-  if (p1 !== p2) return $("#lockMsg").textContent = "كلمتا المرور مو متطابقتين.";
-  $("#btnLock").disabled = true; $("#lockMsg").textContent = "جارٍ التشفير والحفظ…";
+  if (p1.length < 8) return msg("#lockMsg","كلمة المرور لازم تكون 8 أحرف أو أكثر.","err");
+  if (p1 !== p2) return msg("#lockMsg","كلمتا المرور مو متطابقتين.","err");
+  $("#btnLock").disabled = true; msg("#lockMsg","جارٍ التشفير والحفظ…");
   try{
     const box = await lockToken(p1, token);
     const body = JSON.stringify({ description:"my-projects: encrypted key", files:{ [LOCK_FILE]:{ content: JSON.stringify(box) } } });
     if (lockInfo) await gh(`/gists/${lockInfo.id}`, { method:"PATCH", body });
     else await gh("/gists", { method:"POST", body: JSON.stringify(Object.assign(JSON.parse(body), { public:true })) });
     $("#lockPass").value = $("#lockPass2").value = "";
-    $("#lockMsg").textContent = "تم. الحين تقدر تدخل من أي جهاز بكلمة المرور.";
+    msg("#lockMsg","تم ✓ الحين تقدر تدخل من أي جهاز بكلمة المرور.","ok");
     await refreshLockState();
-  }catch(e){ $("#lockMsg").textContent = "ما قدرت أحفظ: " + e.message; }
+  }catch(e){ msg("#lockMsg","ما قدرت أحفظ: " + e.message,"err"); }
   $("#btnLock").disabled = false;
 };
 $("#btnUnlockDel").onclick = async () => {
   if (!lockInfo) return;
-  try{ await gh(`/gists/${lockInfo.id}`, { method:"DELETE" }); $("#lockMsg").textContent = "انحذف المفتاح المقفول."; await refreshLockState(); }
-  catch(e){ $("#lockMsg").textContent = "ما قدرت أحذف: " + e.message; }
+  if (!delArmed){ delArmed = true; $("#btnUnlockDel").textContent = "متأكد؟ اضغط مرة ثانية للحذف"; return; }
+  delArmed = false; $("#btnUnlockDel").textContent = "حذف المفتاح المقفول من GitHub";
+  try{ await gh(`/gists/${lockInfo.id}`, { method:"DELETE" }); msg("#lockMsg","انحذف المفتاح المقفول.","ok"); await refreshLockState(); }
+  catch(e){ msg("#lockMsg","ما قدرت أحذف: " + e.message,"err"); }
 };
 $("#btnUseToken").onclick = () => { $("#formPass").hidden = true; $("#formLogin").hidden = false; };
 $("#formPass").onsubmit = async e => {
