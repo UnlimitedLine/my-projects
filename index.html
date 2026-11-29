@@ -304,6 +304,12 @@ body{margin:0}
       </div>
       <div class="key-msg" id="lockMsg" style="padding:10px 14px;border-bottom:1px solid var(--line)"></div>
       <button type="button" class="key-del" id="btnUnlockDel" hidden>حذف المفتاح المقفول من GitHub</button>
+      <div class="key-step" id="delStep" hidden style="border-bottom:0">
+        <div class="key-h" style="color:var(--danger)">حذف المفتاح المقفول</div>
+        <label class="key-l">اكتب كلمة المرور للتأكيد<input class="key-in" id="delPass" type="password" autocomplete="off" placeholder="كلمة المرور"></label>
+        <div class="key-row"><button type="button" class="btn danger" id="btnDelConfirm" style="flex:1;justify-content:center">حذف</button><button type="button" class="btn" id="btnDelCancel">إلغاء</button></div>
+        <div class="key-msg" id="delMsg"></div>
+      </div>
     </section>
     <div class="actions">
       <button type="button" class="btn sm" id="btnImport">استيراد نسخة احتياطية</button>
@@ -736,7 +742,7 @@ $("#formType").onsubmit = e => {
 /* ---------- Settings ---------- */
 $("#btnSettings").onclick = () => {
   const s = state.settings; $("#setForks").checked = s.includeForks; $("#setArchived").checked = s.includeArchived; $("#setTheme").value = s.theme||"";
-  $("#dlgSettings").showModal(); msg("#lockMsg",""); msg("#copyMsg",""); delArmed = false; $("#btnUnlockDel").textContent = "حذف المفتاح المقفول من GitHub"; refreshLockState();
+  $("#dlgSettings").showModal(); msg("#lockMsg",""); msg("#copyMsg",""); refreshLockState().then(() => showDel(false));
 };
 $("#setCancel").onclick = () => $("#dlgSettings").close();
 $("#formSettings").onsubmit = e => {
@@ -810,7 +816,7 @@ async function findLockGist(){
   const raw = await fetch(g.files[LOCK_FILE].raw_url);
   return raw.ok ? { id:g.id, box: await raw.json() } : null;
 }
-let lockInfo = null, delArmed = false;
+let lockInfo = null;
 function msg(sel, text, kind){ const el = $(sel); el.textContent = text; el.className = "key-msg" + (kind ? " " + kind : ""); }
 async function refreshLockState(){
   try{ lockInfo = await findLockGist(); }catch{ lockInfo = null; }
@@ -869,12 +875,17 @@ $("#btnLock").onclick = async () => {
   }catch(e){ msg("#lockMsg","ما قدرت أحفظ: " + e.message,"err"); }
   $("#btnLock").disabled = false;
 };
-$("#btnUnlockDel").onclick = async () => {
+function showDel(open){ $("#delStep").hidden = !open; $("#btnUnlockDel").hidden = open || !lockInfo; $("#delPass").value = ""; msg("#delMsg",""); }
+$("#btnUnlockDel").onclick = () => { showDel(true); $("#delPass").focus(); };
+$("#btnDelCancel").onclick = () => showDel(false);
+$("#btnDelConfirm").onclick = async () => {
   if (!lockInfo) return;
-  if (!delArmed){ delArmed = true; $("#btnUnlockDel").textContent = "متأكد؟ اضغط مرة ثانية للحذف"; return; }
-  delArmed = false; $("#btnUnlockDel").textContent = "حذف المفتاح المقفول من GitHub";
-  try{ await gh(`/gists/${lockInfo.id}`, { method:"DELETE" }); msg("#lockMsg","انحذف المفتاح المقفول.","ok"); await refreshLockState(); }
-  catch(e){ msg("#lockMsg","ما قدرت أحذف: " + e.message,"err"); }
+  $("#btnDelConfirm").disabled = true; msg("#delMsg","جارٍ التحقق…");
+  try{ await unlockToken($("#delPass").value, lockInfo.box); }
+  catch{ $("#btnDelConfirm").disabled = false; return msg("#delMsg","كلمة المرور غلط.","err"); }
+  try{ await gh(`/gists/${lockInfo.id}`, { method:"DELETE" }); await refreshLockState(); showDel(false); msg("#lockMsg","انحذف المفتاح المقفول.","ok"); }
+  catch(e){ msg("#delMsg","ما قدرت أحذف: " + e.message,"err"); }
+  $("#btnDelConfirm").disabled = false;
 };
 $("#btnUseToken").onclick = () => { $("#formPass").hidden = true; $("#formLogin").hidden = false; };
 $("#formPass").onsubmit = async e => {
