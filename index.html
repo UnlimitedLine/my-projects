@@ -358,7 +358,7 @@ label.f input:focus,label.f select:focus,.f-in:focus{border-color:var(--accent);
         <span class="sec-t">المنصات</span>
         <p class="hint">حدّد كل المنصات اللي المشروع منزّل عليها، وبعدين عبّي تفاصيل كل منصة تحت.</p>
         <div class="pchecks" id="platChecks"></div>
-        <p class="hint">لكل منصة رقم إصدار وتاريخ آخر تحديث. إذا ربطت المنصة بمستودع، يُحسب التاريخ تلقائياً من آخر رفع للكود فيه، ويُستخدم تاريخك اليدوي إذا كان أحدث.</p>
+        <p class="hint">رقم الإصدار يُقرأ تلقائياً: من إصدارات GitHub إن وُجدت، وإلا من ملفات الكود (مثل appinfo.json لـ LG و build.gradle لأندرويد و pubspec.yaml لـ Flutter). اكتب الرقم يدوياً بس إذا ما لقيته الصفحة. التاريخ يُحسب من آخر رفع للكود.</p>
         <div id="platList" class="sec"></div>
       </div>
       <div class="sec">
@@ -509,6 +509,7 @@ const DEFAULT_STATE = { version:2, settings:{ includeForks:false, includeArchive
 let state = LS.get("pd.state", null) || clone(DEFAULT_STATE);
 let cache = LS.get("pd.cache2", { repos:{}, syncedAt:null });
 let releaseData = LS.get("pd.releases", {});
+let codeVer = LS.get("pd.codever", {});
 let token = LS.get("pd.token", "");
 let gistId = LS.get("pd.gist", "");
 let saveTimer = null, lastSavedJson = null;
@@ -546,6 +547,76 @@ async function fetchReleases(full){
     const rels = await gh(`/repos/${full}/releases?per_page=20`);
     return { releases: rels.filter(r => !r.draft).map(r => ({ tag:r.tag_name, name:r.name||"", date:r.published_at||r.created_at, url:r.html_url, assets:(r.assets||[]).map(a => a.name) })) };
   }catch{ return releaseData[full] || { releases:[] }; }
+}
+
+/* ---------- Plan B: read the version written in the code ---------- */
+// When a repo has no GitHub releases, look for the version in its files (webOS appinfo.json, Android build.gradle, Flutter pubspec.yaml, Xcode project, package.json…).
+// Cached per repo and only re-read after a new push.
+const VFILES = /(^|\/)(appinfo\.json|build\.gradle(\.kts)?|pubspec\.yaml|package\.json|app\.json|manifest\.json|Info\.plist|project\.pbxproj|tauri\.conf\.json|Cargo\.toml|pyproject\.toml|[^/]+\.csproj|VERSION|version\.txt)$/i;
+const VSKIP = /(^|\/)(node_modules|\.git|build|dist|out|vendor|Pods|\.dart_tool|\.gradle|example|examples|test|tests|__tests__|docs|backup[^/]*|.*-backup[^/]*|third_party|libs?)\//i;
+function parseVersion(path, text){
+  const name = path.split("/").pop().toLowerCase();
+  const ok = v => { v = String(v||"").trim(); return /^\d+(\.\d+)*([+-][0-9A-Za-z.]+)?$/.test(v) && v !== "0.0.0" ? v.replace(/\+.*$/, "") : ""; };
+  try{
+    if (name.endsWith(".json")){ const j = JSON.parse(text); return ok(j.version) || ok(j.expo && j.expo.version) || ok(j.package && j.package.version); }
+    let m;
+    if (name.startsWith("build.gradle")) return (m = text.match(/versionName\s*[=(]?\s*["']([^"']+)["']/)) ? ok(m[1]) : "";
+    if (name === "pubspec.yaml") return (m = text.match(/^version:\s*["']?([^\s"']+)/m)) ? ok(m[1]) : "";
+    if (name === "info.plist") return (m = text.match(/CFBundleShortVersionString<\/key>\s*<string>([^<]+)</)) ? ok(m[1]) : "";
+    if (name === "project.pbxproj"){ const all = [...text.matchAll(/MARKETING_VERSION = "?([\d.]+)"?;/g)].map(x => x[1]); return all.length ? ok(all.sort((a,b) => b.localeCompare(a, undefined, { numeric:true }))[0]) : ""; }
+    if (name.endsWith(".csproj")) return (m = text.match(/<(ApplicationDisplayVersion|Version)>([^<]+)</)) ? ok(m[2]) : "";
+    if (name === "cargo.toml" || name === "pyproject.toml") return (m = text.match(/^version\s*=\s*"([^"]+)"/m)) ? ok(m[1]) : "";
+    return (m = text.match(/\d+(\.\d+)+/)) ? ok(m[0]) : "";
+  }catch{ return ""; }
+}
+async function ghRaw(path){
+  const r = await fetch("https://api.github.com" + path, { headers:{ "Accept":"application/vnd.github.raw+json", "Authorization":"Bearer " + token, "X-GitHub-Api-Version":"2022-11-28" } });
+  if (!r.ok) throw new Error(r.status); return r.text();
+}
+async function fetchCodeVersions(full){
+  const m = cache.repos[full]; if (!m || !m.pushed_at) return;
+  const old = codeVer[full]; if (old && old.pushed_at === m.pushed_at) return;
+  const enc = s => s.split("/").map(encodeURIComponent).join("/");
+  try{
+    const branch = m.branch || (await gh(`/repos/${full}`)).default_branch;
+    const tree = await gh(`/repos/${full}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
+    const cand = (tree.tree||[]).filter(t => t.type === "blob" && VFILES.test(t.path) && !VSKIP.test(t.path + "/") && t.path.split("/").length <= 6)
+      .sort((a,b) => a.path.split("/").length - b.path.split("/").length).slice(0, 14);
+    const files = [];
+    for (const f of cand){ try{ const v = parseVersion(f.path, await ghRaw(`/repos/${full}/contents/${enc(f.path)}?ref=${encodeURIComponent(branch)}`)); if (v) files.push({ path:f.path, version:v }); }catch{} }
+    codeVer[full] = { pushed_at:m.pushed_at, files };
+  }catch{ /* keep the old result */ }
+}
+// which file fits a platform best: by file type, plus a bonus when its folder names the platform
+const VPREF = {
+  webos:{ "appinfo.json":12, "package.json":3 },
+  android:{ "build.gradle":10, "pubspec.yaml":8, "app.json":7, "package.json":2 },
+  tv:{ "build.gradle":10, "pubspec.yaml":8, "app.json":7, "package.json":2 },
+  ios:{ "project.pbxproj":10, "info.plist":9, "pubspec.yaml":8, "app.json":7, "package.json":2 },
+  windows:{ "csproj":9, "tauri.conf.json":9, "package.json":6, "cargo.toml":6, "pubspec.yaml":5 },
+  mac:{ "csproj":8, "tauri.conf.json":9, "package.json":6, "cargo.toml":6, "pubspec.yaml":5, "project.pbxproj":7 },
+  web:{ "package.json":8, "manifest.json":4, "pubspec.yaml":3 },
+  server:{ "package.json":8, "pyproject.toml":8, "cargo.toml":8, "csproj":6 },
+  bot:{ "package.json":8, "pyproject.toml":8, "cargo.toml":8, "csproj":6 },
+};
+const PDIR = { android:["android","apk","mobile"], tv:["tv","androidtv","atv"], webos:["webos","lg"], ios:["ios","iphone","ipad"], web:["web","site","www","frontend"], windows:["windows","win","desktop","electron"], mac:["mac","macos"], server:["server","backend","api"], bot:["bot"] };
+function codeVersion(project, plat){
+  const repos = plat.repo ? [plat.repo] : project.repos;
+  const pref = VPREF[plat.type] || { "version":6, "version.txt":6, "package.json":5, "pubspec.yaml":4, "build.gradle":4, "app.json":4, "appinfo.json":4, "csproj":4, "cargo.toml":4, "pyproject.toml":4 };
+  let best = null;
+  for (const full of repos){
+    for (const f of ((codeVer[full]||{}).files||[])){
+      const name = f.path.split("/").pop().toLowerCase().replace(/\.kts$/, "").replace(/^.*\.csproj$/, "csproj");
+      let score = pref[name] || (name === "version" || name === "version.txt" ? 5 : 0);
+      if (!score) continue;
+      const dirs = f.path.toLowerCase().split("/").slice(0, -1).flatMap(d => d.split(/[^a-z0-9]+/));
+      if ((PDIR[plat.type]||[]).some(k => dirs.includes(k))) score += 5;
+      if (Object.entries(PDIR).some(([t, ks]) => t !== plat.type && !(plat.type === "tv" && t === "android") && ks.some(k => dirs.includes(k)))) score -= 4;
+      score -= dirs.length * 0.1;
+      if (!best || score > best.score) best = { score, version:f.version, path:f.path, repo:full };
+    }
+  }
+  return best && best.score > 0 ? best : null;
 }
 
 /* ---------- Config in a secret gist ---------- */
@@ -609,9 +680,13 @@ function resolvePlatform(project, plat){
     const m = cache.repos[plat.repo];
     if (m && m.pushed_at) consider({ date:m.pushed_at, version:"", source:"آخر رفع كود" });
   }
-  if (plat.manualDate) consider({ date:plat.manualDate, version:plat.manualVersion||"", source:"إدخال يدوي" });
-  if (best && !best.version && plat.manualVersion) best = Object.assign({}, best, { version:plat.manualVersion });
-  if (!best && plat.manualVersion) best = { date:null, version:plat.manualVersion, source:"إدخال يدوي" };
+  const cv = best && best.version ? null : codeVersion(project, plat);
+  if (!best && cv){ const m = cache.repos[cv.repo]; consider({ date:m && m.pushed_at, version:"", source:"آخر رفع كود" }); }
+  if (plat.manualDate) consider({ date:plat.manualDate, version:cv ? "" : plat.manualVersion||"", source:"إدخال يدوي" });
+  if (best && !best.version && cv) best = Object.assign({}, best, { version:cv.version, vsrc:"من ملف " + cv.path + (plat.repo ? "" : " في " + cv.repo.split("/")[1]) });
+  if (best && !best.version && plat.manualVersion) best = Object.assign({}, best, { version:plat.manualVersion, vsrc:"مكتوب يدوياً" });
+  if (!best && cv) best = { date:null, version:cv.version, source:"", vsrc:"من ملف " + cv.path };
+  if (!best && plat.manualVersion) best = { date:null, version:plat.manualVersion, source:"إدخال يدوي", vsrc:"مكتوب يدوياً" };
   return best;
 }
 function projectLast(p){
@@ -635,18 +710,18 @@ async function sync(){
   if (syncing || !token) return; syncing = true; errNotice = ""; render();
   try{
     const repos = await fetchRepos();
-    for (const r of repos) cache.repos[r.full_name] = { url:r.html_url, pushed_at:r.pushed_at, private:r.private, fork:!!r.fork, disabled:!!(r.disabled||r.archived) };
+    for (const r of repos) cache.repos[r.full_name] = { url:r.html_url, branch:r.default_branch, pushed_at:r.pushed_at, private:r.private, fork:!!r.fork, disabled:!!(r.disabled||r.archived) };
     cache.syncedAt = new Date().toISOString();
     // releases (a few at a time)
     const queue = repos.filter(keepRepo).map(r => r.full_name);
-    const worker = async () => { while (queue.length){ const full = queue.shift(); releaseData[full] = await fetchReleases(full); } };
+    const worker = async () => { while (queue.length){ const full = queue.shift(); releaseData[full] = await fetchReleases(full); if (!(releaseData[full].releases||[]).length) await fetchCodeVersions(full); } };
     await Promise.all([worker(), worker(), worker(), worker()]);
     const claimed = new Set(state.projects.flatMap(p => p.repos));
     for (const r of repos.filter(keepRepo)){
       if (claimed.has(r.full_name) || state.ignoredRepos.includes(r.full_name)) continue;
       state.projects.push({ id:uid(), name:r.name, desc:r.description||"", url:r.homepage||"", repos:[r.full_name], platforms:detectPlatforms(r.full_name), hidden:false, auto:true });
     }
-    LS.set("pd.cache2", cache); LS.set("pd.releases", releaseData); save();
+    LS.set("pd.cache2", cache); LS.set("pd.releases", releaseData); LS.set("pd.codever", codeVer); save();
   }catch(e){
     if (e.status === 401){ logout(e.message); return; }
     errNotice = "تعذّر التحديث من GitHub: " + e.message;
@@ -739,8 +814,8 @@ function render(){
       if (!plats.length) return `<td class="plat is-empty"><div class="cell"><span class="none" aria-label="غير منشور"></span></div></td>`;
       return `<td class="plat">${plats.map(pl => {
         const r = resolvePlatform(p, pl), fr = r && r.date ? fresh(r.date) : "";
-        const ver = r && r.version ? `<span class="ver">${esc(r.version)}</span>` : (plats.length>1 || pl.label ? `<span class="lbl">${esc(platName(pl))}</span>` : "");
-        const age = r && r.date ? `<span class="age" title="${esc(absd(r.date) + " · " + r.source)}"><i class="dot ${fr}"></i>${esc(rel(r.date))}</span>` : `<span class="age">بدون تاريخ</span>`;
+        const ver = r && r.version ? `<span class="ver" title="${esc("الإصدار " + (r.vsrc || r.source || ""))}">${esc(r.version)}</span>` : (plats.length>1 || pl.label ? `<span class="lbl">${esc(platName(pl))}</span>` : "");
+        const age = r && r.date ? `<span class="age" title="${esc(absd(r.date) + (r.source ? " · " + r.source : ""))}"><i class="dot ${fr}"></i>${esc(rel(r.date))}</span>` : `<span class="age">بدون تاريخ</span>`;
         return `<div class="cell" data-plat="${esc(pl.id)}"><span class="chip ${fr}" title="${esc(platName(pl))}"><span class="m-ic">${t.icon}</span>${ver}${age}</span></div>`;
       }).join("")}</td>`;
     }).join("");
@@ -766,6 +841,7 @@ function platCard(pl, focus){
   const div = document.createElement("div");
   div.className = "plat-card" + (focus ? " focus" : ""); div.dataset.id = pl.id;
   const r = editing ? resolvePlatform(editing, pl) : null;
+  const cv = editing ? codeVersion(editing, pl) : null;
   div.innerHTML = `
     <div class="plat-top">
       <span class="ic">${typeInfo(pl.type).icon}</span>
@@ -773,13 +849,13 @@ function platCard(pl, focus){
       <button type="button" class="btn ghost sm danger" data-rm aria-label="حذف المنصة">✕</button>
     </div>
     <div class="grid2">
-      <label class="f">رقم الإصدار<input data-f="manualVersion" dir="ltr" value="${esc(pl.manualVersion||"")}" placeholder="1.0.0"></label>
+      <label class="f">رقم الإصدار (احتياطي)<input data-f="manualVersion" dir="ltr" value="${esc(pl.manualVersion||"")}" placeholder="${esc(cv ? "تلقائي: " + cv.version : "1.0.0")}"></label>
       <label class="f">تاريخ آخر تحديث<input data-f="manualDate" type="date" value="${esc((pl.manualDate||"").slice(0,10))}"></label>
       <label class="f">المستودع المرتبط<select data-f="repo">${repoOptions(pl.repo||"")}</select></label>
       <label class="f">اسم عرض (اختياري)<input data-f="label" value="${esc(pl.label||"")}" placeholder="مثلاً: Google Play"></label>
     </div>
     <label class="f">رابط المتجر أو التحميل<input data-f="link" dir="ltr" value="${esc(pl.link||"")}" placeholder="https://"></label>
-    <div class="plat-status">${r && r.date ? `<i class="dot ${fresh(r.date)}"></i> آخر تحديث ${esc(rel(r.date))} (${esc(absd(r.date))}) · ${esc(r.source)}` : "لا يوجد تاريخ بعد"}${safeUrl(pl.link) ? ` · <a href="${esc(pl.link)}" target="_blank" rel="noopener">فتح الرابط</a>` : ""}</div>`;
+    <div class="plat-status">${r && r.date ? `<i class="dot ${fresh(r.date)}"></i> آخر تحديث ${esc(rel(r.date))} (${esc(absd(r.date))}) · ${esc(r.source)}` : "لا يوجد تاريخ بعد"}${cv ? ` · الإصدار <b dir="ltr">${esc(cv.version)}</b> يُقرأ تلقائياً من <span dir="ltr">${esc(cv.path)}</span>` : ""}${safeUrl(pl.link) ? ` · <a href="${esc(pl.link)}" target="_blank" rel="noopener">فتح الرابط</a>` : ""}</div>`;
   div.querySelector("[data-rm]").onclick = () => { div.remove(); renderPlatChecks(); };
   const sel = div.querySelector('[data-f="type"]');
   sel.dataset.prev = pl.type;
@@ -963,8 +1039,8 @@ $("#fileImport").onchange = async e => {
   }catch{ notice = "الملف غير صالح."; render(); }
 };
 function logout(msg){
-  LS.del("pd.token"); LS.del("pd.gist"); LS.del("pd.state"); LS.del("pd.cache2"); LS.del("pd.releases"); LS.del("pd.login"); LS.del("pd.drafts"); drafts = {};
-  token = ""; gistId = ""; state = clone(DEFAULT_STATE); cache = { repos:{}, syncedAt:null }; releaseData = {};
+  LS.del("pd.token"); LS.del("pd.gist"); LS.del("pd.state"); LS.del("pd.cache2"); LS.del("pd.releases"); LS.del("pd.codever"); LS.del("pd.login"); LS.del("pd.drafts"); drafts = {};
+  token = ""; gistId = ""; state = clone(DEFAULT_STATE); cache = { repos:{}, syncedAt:null }; releaseData = {}; codeVer = {};
   syncing = false;
   if ($("#dlgSettings").open) $("#dlgSettings").close();
   showLogin(msg || "");
