@@ -712,6 +712,27 @@ async function sync(){
     const repos = await fetchRepos();
     for (const r of repos) cache.repos[r.full_name] = { url:r.html_url, branch:r.default_branch, pushed_at:r.pushed_at, private:r.private, fork:!!r.fork, disabled:!!(r.disabled||r.archived) };
     cache.syncedAt = new Date().toISOString();
+    // repos renamed on GitHub: follow the redirect and update every project that still uses the old name
+    const have = new Set(repos.map(r => r.full_name));
+    const refs = [...new Set(state.projects.flatMap(p => p.repos.concat(p.platforms.map(pl => pl.repo).filter(Boolean))))].filter(f => !have.has(f));
+    let renamed = false;
+    for (const oldName of refs){
+      try{
+        const r = await gh(`/repos/${oldName}`);
+        if (!r || !r.full_name || r.full_name === oldName || !have.has(r.full_name)) continue;
+        state.projects.forEach(p => {
+          p.repos = [...new Set(p.repos.map(x => x === oldName ? r.full_name : x))];
+          p.platforms.forEach(pl => { if (pl.repo === oldName) pl.repo = r.full_name; });
+        });
+        state.ignoredRepos = state.ignoredRepos.map(x => x === oldName ? r.full_name : x);
+        renamed = true;
+      }catch{}
+    }
+    if (renamed){
+      // drop auto-added duplicates that the renamed repo now belongs to
+      const owned = new Set(state.projects.filter(p => !p.auto).flatMap(p => p.repos));
+      state.projects = state.projects.filter(p => !(p.auto && p.repos.length && p.repos.every(r => owned.has(r))));
+    }
     // releases (a few at a time)
     const queue = repos.filter(keepRepo).map(r => r.full_name);
     const worker = async () => { while (queue.length){ const full = queue.shift(); releaseData[full] = await fetchReleases(full); if (!(releaseData[full].releases||[]).length) await fetchCodeVersions(full); } };
