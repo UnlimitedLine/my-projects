@@ -1773,8 +1773,9 @@ async function uploadChanges(remote, picks, dels){
 /* Full backup: an exact copy of the folder (all but generated files), on its own branch so keys never mix with the source code.
    Small files are packed together and big ones are cut into slices, so size is no limit. devices/<id>.json lists one computer's files:
    { p:path, s:size, m:mtime, c:crc32, h:hash, b:[blob shas], o:offset in the pack }. A path ending in "/" is an empty folder. */
-const FULL = "full-backup", SLICE = 16 * 1024 * 1024, PACKED = 8 * 1024 * 1024;
-const FULL_README = "# نسخة كاملة من مجلد المشروع\n\nهذا الفرع ترفعه صفحة «مشاريعي»، وفيه مفاتيح وأسرار، فلا تخلي المستودع عام.\nالملفات مقسمة هنا، ولاسترجاعها افتح الصفحة ← «مقارنة ورفع» ← «تنزيل النسخة الكاملة».\n";
+// The copy sits on a ref outside refs/heads, so an ordinary git clone or fetch doesn't download it. FULL is the branch it used before.
+const FULL = "full-backup", COPY = "backup/full", SLICE = 16 * 1024 * 1024, PACKED = 8 * 1024 * 1024;
+const FULL_README = "# نسخة كاملة من مجلد المشروع\n\nهذي النسخة ترفعها صفحة «مشاريعي»، وفيه مفاتيح وأسرار، فلا تخلي المستودع عام.\nالملفات مقسمة هنا، ولاسترجاعها افتح الصفحة ← «مقارنة ورفع» ← «تنزيل النسخة الكاملة».\n";
 let deviceId = LS.get("pd.device", ""); if (!deviceId){ deviceId = uid(); LS.set("pd.device", deviceId); }
 const CRC_T = Uint32Array.from({ length:256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
 function crc32(bytes, crc = 0){ let c = ~crc; for (let i = 0; i < bytes.length; i++) c = CRC_T[(c ^ bytes[i]) & 255] ^ (c >>> 8); return ~c >>> 0; }
@@ -1788,7 +1789,9 @@ async function hashFile(f){
 }
 async function readFull(repo){
   const out = { commit:"", blobs:new Map(), devices:{} };
-  let ref; try{ ref = await ghs(`/repos/${repo}/git/ref/heads/${FULL}`); }catch(e){ if (e.status === 404 || e.status === 409) return out; throw e; }
+  const find = async name => { try{ return await ghs(`/repos/${repo}/git/ref/${name}`); }catch(e){ if (e.status === 404 || e.status === 409) return null; throw e; } };
+  let ref = await find(COPY); if (!ref){ ref = await find("heads/" + FULL); out.onBranch = !!ref; }
+  if (!ref) return out;
   const c = await ghs(`/repos/${repo}/git/commits/${ref.object.sha}`);
   out.commit = c.sha; out.blobs = await readTree(repo, c.tree.sha);
   for (const [path, b] of out.blobs){ const m = path.match(/^devices\/(.+)\.json$/); if (m) out.devices[m[1]] = JSON.parse(new TextDecoder().decode(await ghs(`/repos/${repo}/git/blobs/${b.sha}`, { raw:true }))); }
@@ -1828,8 +1831,10 @@ async function uploadFull(repo, full, folder, project){
     for (const [id, d] of Object.entries(devices)){ tree.set(`devices/${id}.json`, await post(enc.encode(JSON.stringify(d)))); d.files.forEach(e => e.b.forEach(b => tree.set("data/" + b.slice(0, 2) + "/" + b, b))); }
     const t = await ghs(`${api}/trees`, { method:"POST", body:{ tree:[...tree].map(([path, sha]) => ({ path, mode:"100644", type:"blob", sha })) } });
     const c = await ghs(`${api}/commits`, { method:"POST", body:{ message:"نسخة كاملة: " + project + " [skip ci]", tree:t.sha, parents:parent ? [parent] : [] } });
-    if (parent) await ghs(`${api}/refs/heads/${FULL}`, { method:"PATCH", body:{ sha:c.sha, force:false } });
-    else await ghs(`${api}/refs`, { method:"POST", body:{ ref:"refs/heads/" + FULL, sha:c.sha } });
+    if (parent && !now.onBranch) await ghs(`${api}/refs/${COPY}`, { method:"PATCH", body:{ sha:c.sha, force:false } });
+    else await ghs(`${api}/refs`, { method:"POST", body:{ ref:"refs/" + COPY, sha:c.sha } });
+    // the new ref holds the old branch's whole history, so the branch can go; if it can't be removed, nothing is lost
+    if (now.onBranch){ now.onBranch = false; try{ await ghs(`${api}/refs/heads/${FULL}`, { method:"DELETE", missingOk:true }); }catch{} }
     parent = c.sha; since = 0;
   };
   let pack = [], packN = 0;
@@ -2085,7 +2090,7 @@ function renderSy(){
       h += `<details class="sy-sec" data-k="gone"><summary>موجودة على GitHub ومو على جهازك (${r.gone.length})</summary><p class="hint">${can ? "تبقى محفوظة على GitHub ما لم تختر حذفها." : "ما وصلت جهازك بعد. تبقى محفوظة على GitHub، والرفع ما يلمسها."}</p>${can ? `<label class="check"><input type="checkbox" id="syDel" ${S.del ? "checked" : ""} ${dis}> احذف ${nFiles(can)} كانت على جهازك وحذفتها، من GitHub مع الرفع (تبقى في سجل المستودع)</label>` : ""}${syList("gone", r.gone, g =>
       `<div class="sy-file"><button type="button" class="path" data-diff="${esc(g.path)}"><bdi dir="ltr">${esc(g.path)}</bdi></button>${g.elsewhere ? '<span class="bdg">ما وصل جهازك</span>' : ""}<span class="sz" dir="ltr">${fmtSize(g.size||0)}</span></div>`)}</details>`; }
     const wait = new Set(F.pending.map(f => f.root).filter(Boolean));
-    if (r.extra.length && !F.pub) h += `<details class="sy-sec" data-k="kept" open><summary>محفوظة في النسخة الكاملة فقط (${r.extra.length})</summary><p class="hint">تنرفع لفرع منفصل اسمه <bdi dir="ltr">${FULL}</bdi> في نفس المستودع الخاص، وترجع لك مع «تنزيل النسخة الكاملة». لا تحوّل المستودع إلى عام لأن فيه مفاتيحك.</p>${Object.keys(KEPT).map(k => { const rows = r.extra.filter(x => x.kind === k); if (!rows.length) return "";
+    if (r.extra.length && !F.pub) h += `<details class="sy-sec" data-k="kept" open><summary>محفوظة في النسخة الكاملة فقط (${r.extra.length})</summary><p class="hint">تنرفع لمكان منفصل عن السورس في نفس المستودع الخاص، فما تنزل مع تحديث المشروع، وترجع لك مع «تنزيل النسخة الكاملة». لا تحوّل المستودع إلى عام لأن فيه مفاتيحك.</p>${Object.keys(KEPT).map(k => { const rows = r.extra.filter(x => x.kind === k); if (!rows.length) return "";
       return `<p class="hint"><b>${KEPT[k][0]} ${KEPT[k][1]}</b></p>${syList("kp-" + k, rows, x => `<div class="sy-file">${k === "gen" ? `<input type="checkbox" checked data-inc="${esc(x.path)}" aria-label="حفظ ${esc(x.path)}" ${dis}>` : ""}<span class="path"><bdi dir="ltr">${esc(x.path)}${x.dir ? "/" : ""}</bdi></span><span class="bdg ${wait.has(x.path) ? "new" : ""}">${wait.has(x.path) ? "بينرفع" : "مرفوع"}</span><span class="sz" dir="ltr">${fmtSize(x.size)}</span></div>`)}`; }).join("")}</details>`;
     if (bad.length) h += `<details class="sy-sec" data-k="bad" open><summary>⚠️ ما قدرت أقرأها (${bad.length})</summary><p class="hint">يمكن مفتوحة في برنامج ثاني. اقفله وقارن مرة ثانية.</p>${syList("bad", bad, s => `<div class="sy-file"><span class="path"><bdi dir="ltr">${esc(s.path)}${s.dir ? "/" : ""}</bdi></span></div>`)}</details>`;
     h += `<details class="sy-sec" data-k="gen"><summary>♻️ تتولد تلقائياً وما تنرفع (${gen.length})</summary><p class="hint">مكتبات وناتج بناء وملفات مؤقتة يعيد البرنامج إنشاءها.${F.pub ? "" : " إذا فيها شي تبغاه، حدّده وينحفظ في النسخة الكاملة."}</p>${syList("gen", gen, s => `<div class="sy-file">${F.pub ? "" : `<input type="checkbox" data-inc="${esc(s.path)}" aria-label="حفظ ${esc(s.path)}" ${dis}>`}<span class="path"><bdi dir="ltr">${esc(s.path)}${s.dir ? "/" : ""}</bdi></span>${s.size ? `<span class="sz" dir="ltr">${fmtSize(s.size)}</span>` : ""}</div>`)}
