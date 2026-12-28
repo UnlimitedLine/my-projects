@@ -1424,7 +1424,7 @@ async function readTree(repo, sha, subs){
 // all: every file of the folder except generated ones (the full backup). files: the part compared with the source branch.
 // skipped: what is left out, as whole folders where possible. src.include holds generated folders the user ticked.
 async function walkFolder(root, remote, include){
-  const all = [], files = [], skipped = [], extra = new Map(), inc = new Set(include), rdirs = new Set();
+  const all = [], files = [], skipped = [], nested = [], extra = new Map(), inc = new Set(include), rdirs = new Set();
   for (const p of remote.files.keys()){ let i = p.length; while ((i = p.lastIndexOf("/", i - 1)) > 0) rdirs.add(p.slice(0, i)); }
   const skip = (path, kind, dir, size) => skipped.push({ path, kind, dir:!!dir, size });
   const note = (top, kind, dir, size) => { const e = extra.get(top) || { path:top, kind, dir, n:0, size:0 }; e.n++; e.size += size; extra.set(top, e); };
@@ -1452,13 +1452,13 @@ async function walkFolder(root, remote, include){
       else if (SECRET(h.name) || DATAFILE.test(h.name)){ const f = await stat(h, path); if (f){ add(path, h, f, path); note(path, SECRET(h.name) ? "secret" : "ignored", false, f.size); } }
     }
   }
-  async function walk(dir, prefix, rules, parentIg){
+  async function walk(dir, prefix, rules, parentIg, nest){
     const l = await list(dir, prefix); if (!l) return;
     const gi = l.find(h => h.kind === "file" && h.name === ".gitignore");
     if (gi) try{ rules = rules.concat(parseIgnore(await (await gi.getFile()).text(), prefix)); }catch{}
     if (!l.length && prefix) add(prefix, null, { size:0, lastModified:0 }, "");
     // a separate git checkout inside the folder (a worktree, another project) isn't part of this source: full backup only
-    if (prefix && !rdirs.has(prefix.slice(0, -1)) && l.some(h => h.name === ".git")) parentIg = true;
+    if (prefix && !rdirs.has(prefix.slice(0, -1)) && l.some(h => h.name === ".git")){ nest = prefix.slice(0, -1); nested.push(nest); }
     for (const h of l){
       const path = prefix + h.name;
       if (h.kind === "directory"){
@@ -1471,7 +1471,7 @@ async function walkFolder(root, remote, include){
           else{ skip(path, "gen", true); if (BUILDDIR.has(h.name)) await rescue(h, path + "/"); }
           continue;
         }
-        await walk(h, path + "/", rules, parentIg || ignoredBy(rules, path, true));
+        await walk(h, path + "/", rules, parentIg || ignoredBy(rules, path, true), nest);
         continue;
       }
       const f = await stat(h, path); if (!f) continue;
@@ -1481,23 +1481,24 @@ async function walkFolder(root, remote, include){
       }
       const secret = SECRET(h.name);
       if (!secret && GENFILE.test(path) && !inc.has(path)){ skip(path, "gen", false, f.size); continue; }
-      const kind = secret || h.name === ".git" ? "secret" : f.size > MAX_FILE ? "big" : parentIg || ignoredBy(rules, path, false) || inc.has(path) ? "ignored" : "";
-      const o = add(path, h, f, kind ? path : "");
-      if (kind) note(path, kind, false, f.size); else files.push(o);
+      const kind = secret ? "secret" : f.size > MAX_FILE ? "big" : nest ? "nested" : h.name === ".git" ? "git" : parentIg || ignoredBy(rules, path, false) || inc.has(path) ? "ignored" : "";
+      const top = kind === "nested" ? nest : path, o = add(path, h, f, kind ? top : "");
+      if (kind) note(top, kind, kind === "nested", f.size); else files.push(o);
     }
   }
   await walk(root, "", [], false);
-  return { all, files, skipped, extra:[...extra.values()] };
+  return { all, files, skipped, nested, extra:[...extra.values()] };
 }
 async function pool(items, n, fn){ let i = 0; await Promise.all(Array.from({ length:n }, async () => { while (i < items.length){ const k = i++; await fn(items[k], k); } })); }
 const readBytes = async f => new Uint8Array(await (await f.handle.getFile()).arrayBuffer());
 
 /* What the folder was made from. Dates can't tell an old copy from new work, so the project's history does. */
-async function readHead(dir){
+// name: a linked worktree, whose own HEAD sits in .git/worktrees/<name>
+async function readHead(dir, name){
   try{
     const git = await dir.getDirectoryHandle(".git");
     const read = async path => { let d = git; const parts = path.split("/"), n = parts.pop(); for (const x of parts) d = await d.getDirectoryHandle(x); return (await (await d.getFileHandle(n)).getFile()).text(); };
-    const head = (await read("HEAD")).trim(), ref = (head.match(/^ref: (.+)$/) || [])[1];
+    const head = (await read(name ? `worktrees/${name}/HEAD` : "HEAD")).trim(), ref = (head.match(/^ref: (.+)$/) || [])[1];
     let sha = head;
     if (ref) try{ sha = (await read(ref)).trim(); }
       catch{ sha = ((await read("packed-refs")).split(/\r?\n/).find(l => l.endsWith(" " + ref)) || "").split(" ")[0]; }
@@ -1547,6 +1548,46 @@ function riskOf(f, r, known, hist){
   return known || at ? "both" : "unknown";
 }
 
+/* Worktrees of this repo inside its folder: files that match the worktree's commit on GitHub need no copy. What is only here
+   (edits, untracked files, keys) stays in the full copy, and so does everything when GitHub doesn't have the commit. */
+async function dropSavedWorktrees(remote, dir, walked){
+  let saved = 0; const gone = new Set();
+  if (!remote.commit) return saved;
+  for (const nest of walked.nested){
+    const inside = walked.all.filter(f => f.path.startsWith(nest + "/")), link = inside.find(f => f.path === nest + "/.git" && f.handle); if (!link) continue;
+    const name = ((await (await link.handle.getFile()).text()).match(/^gitdir:.*[\\/]\.git[\\/]worktrees[\\/]([^\\/\s]+)\s*$/) || [])[1], head = name && await readHead(dir, name);
+    if (!head) continue;
+    let tree; try{ tree = await treeAt(remote.repo, head, (await ghs(`/repos/${remote.repo}/git/commits/${head}`)).tree.sha); }catch(e){ if (e.status === 404 || e.status === 422) continue; throw e; }
+    syProg(`مراجعة نسخ العمل الداخلية: ${nest.split("/").pop()}`, 72);
+    const before = gone.size; let kept = 0;
+    await pool(inside, 6, async f => {
+      if (f === link || !f.handle){ gone.add(f); return; }
+      const sha = tree.get(f.path.slice(nest.length + 1));
+      try{ if (sha){ const b = await readBytes(f); if (await gitSha(b) === sha || (isText(b) && await gitSha(toLF(b)) === sha)){ gone.add(f); return; } } }catch{}
+      kept++;
+    });
+    if (gone.size > before && !kept) saved++;
+  }
+  if (!gone.size) return saved;
+  walked.all = walked.all.filter(f => !gone.has(f));
+  for (const x of walked.extra){ const mine = [...gone].filter(f => f.root === x.path); x.n -= mine.length; x.size -= mine.reduce((s, f) => s + f.size, 0); }
+  walked.extra = walked.extra.filter(x => x.n > 0);
+  return saved;
+}
+/* "name (conflicted).py", "name (1).py", "name - Copy.py": a side copy, not new work. old: an earlier version of the original. */
+const SIDE = /^(.+?)(?: ?\((?:[^()]*conflicted[^()]*|\d+)\)| - (?:Copy|نسخة)(?: \(\d+\))?)(\.[^.\/]*)?$/i;
+async function markSideCopies(files, remote){
+  for (const f of files){
+    if (f.status !== "new" || f.risk || f.dup || f.to) continue;
+    const cut = f.path.lastIndexOf("/") + 1, m = f.path.slice(cut).match(SIDE), of = m && f.path.slice(0, cut) + m[1] + (m[2] || ""), r = of && remote.files.get(of);
+    if (!r) continue;
+    if (isOne(f, r.sha)){ f.dup = of; continue; }
+    f.side = of;
+    const list = await ghs(`/repos/${remote.repo}/commits?sha=${remote.commit}&path=${encodeURIComponent(of)}&per_page=30`);
+    await pool(list, 6, async c => { if (isOne(f, (await treeAt(remote.repo, c.sha, c.commit.tree.sha)).get(of))) f.risk = "moved"; });
+  }
+}
+
 /* A new file here that GitHub keeps under another path. A shared name proves nothing (index.html), so it takes the same content,
    a rename in the history, or an identical copy seen in an earlier comparison (links).
    dup: GitHub already has it there. to: the file there that this newer copy updates. */
@@ -1575,7 +1616,7 @@ async function compareFolder(src, dir, base){
   syProg("قراءة نسخة GitHub…", 0);
   const remote = src.repo ? await readRemote(src.repo) : { missing:true, files:new Map(), subs:new Set() };
   syProg("قراءة المجلد…", 5);
-  const { all, files, skipped, extra } = await walkFolder(dir, remote, src.include||[]);
+  const walked = await walkFolder(dir, remote, src.include||[]), { files, skipped } = walked;
   let done = 0, lfRepo = false;
   await pool(files, 6, async f => {
     try{
@@ -1595,6 +1636,8 @@ async function compareFolder(src, dir, base){
   const hist = await readHistory(remote, dir, files);
   for (const f of files) if (f.status === "new" || f.status === "changed") f.risk = riskOf(f, remote.files.get(f.path), map[f.path], hist);
   const links = matchElsewhere(files, remote, map, base.links || {}, hist);
+  await markSideCopies(files, remote);
+  const worktrees = await dropSavedWorktrees(remote, dir, walked), { all, extra } = walked;
   const seen = new Set(files.map(f => f.path)), un = skipped.filter(s => s.kind === "unreadable").concat(extra.filter(x => x.kind === "big"));
   const gone = [], hidden = [];
   for (const [path, r] of remote.files){
@@ -1605,11 +1648,15 @@ async function compareFolder(src, dir, base){
   const same = files.filter(f => f.status === "same");
   const full = await compareFull(src, remote, all);
   const overlap = files.filter(f => f.status === "same" || f.status === "changed").length;
+  // the wrong level was picked: look for the folder inside it that matches the repo
+  const odd = remote.files.size >= 5 && overlap < remote.files.size * 0.2, fits = new Map(); let inner = "";
+  if (odd) for (const f of all) for (let i = f.path.indexOf("/"), k = 0; i > 0 && k < 3; i = f.path.indexOf("/", i + 1), k++) if (remote.files.has(f.path.slice(i + 1))){ const d = f.path.slice(0, i); fits.set(d, (fits.get(d) || 0) + 1); }
+  for (const [d, n] of fits) if (n >= remote.files.size * 0.5 && n > (fits.get(inner) || 0)) inner = d;
   const isOld = f => ["old", "removed", "moved"].includes(f.risk);
   const differ = files.filter(f => f.status === "new" || f.status === "changed").sort((a, b) => (a.status === b.status ? 0 : a.status === "changed" ? -1 : 1) || (a.path < b.path ? -1 : 1));
   return { remote, files, skipped, extra, full, same, gone, hidden, differ, links, behind:hist.behind, more:hist.more,
     changes:differ.filter(f => !isOld(f)), stale:differ.filter(isOld),
-    odd:remote.files.size >= 5 && overlap < remote.files.size * 0.2 };
+    worktrees, odd, inner };
 }
 
 /* Upload: one commit on the default branch, made from the exact version that was compared */
@@ -1853,7 +1900,7 @@ const syP = () => state.projects.find(p => p.id === S.pid);
 const sySrc = () => { const p = syP(); return p && p.sources.find(s => s.id === S.sid); };
 const KEPT = {
   secret:["🔑", "أسرار ومفاتيح"], ignored:["🗄️", "ملفات يستثنيها المشروع من السورس، مثل قواعد البيانات والإعدادات"], big:["📦", "أكبر من 100 ميجا"],
-  git:["🕘", "سجل git المحلي بفروعه وتعديلاته المحفوظة"], submodule:["🔗", "مستودعات داخلية"], gen:["♻️", "ملفات متولدة اخترت حفظها"],
+  git:["🕘", "سجل git المحلي بفروعه وتعديلاته المحفوظة"], nested:["📁", "نسخ عمل ومشاريع داخل المجلد"], submodule:["🔗", "مستودعات داخلية"], gen:["♻️", "ملفات متولدة اخترت حفظها"],
 };
 function syProg(text, pct){
   if (!S) return; S.prog = { text, pct:pct == null ? (S.prog||{}).pct || 0 : pct };
@@ -1896,7 +1943,7 @@ async function runCompare(done){
     // files that match GitHub are a known common point for the next comparison
     const map = Object.assign({}, S.base.map); res.same.forEach(f => { map[f.path] = res.remote.files.get(f.path).sha; });
     S.base = { commit:S.base.commit, map, links:Object.assign({}, S.base.links, res.links) }; await idb.set(src.id, Object.assign({ v:2, handle:S.dir }, S.base));
-    S.res = res; S.sel = new Set(res.odd ? [] : res.changes.filter(f => !f.risk && !f.dup).map(f => f.path)); S.del = false; S.pub = false; S.more = {};
+    S.res = res; S.sel = new Set(res.odd ? [] : res.changes.filter(f => !f.risk && !f.dup && !f.side).map(f => f.path)); S.del = false; S.pub = false; S.odd = false; S.more = {};
   }catch(e){ if (S === me) S.err = e.name === "NotFoundError" ? "ما لقيت المجلد على هذا الجهاز. يمكن انحذف أو انتقل، اختره من جديد." : e.message; }
   if (S === me){ S.busy = ""; renderSy(); }
 }
@@ -1904,7 +1951,7 @@ const syDels = () => S.del ? S.res.gone.filter(g => !g.elsewhere).map(g => g.pat
 async function runUpload(){
   if (!S || S.busy || !S.res) return;
   const p = syP(), src = sySrc(), res = S.res, dels = syDels(), picks = res.differ.filter(f => S.sel.has(f.path));
-  if ((dels.length || picks.some(f => f.risk || f.to) || (res.odd && picks.length)) && !S.ask){ S.ask = true; return renderSyFoot(); }
+  if ((dels.length || picks.some(f => f.risk || f.to)) && !S.ask){ S.ask = true; return renderSyFoot(); }
   const goal = picks.map(f => f.to || f.path), twice = goal.find((g, i) => goal.indexOf(g) !== i);
   if (twice){ S.ask = false; S.err = `فيه ملفين محددين يحدّثون نفس الملف على GitHub: ${twice}. خل واحد منهم بس.`; return renderSy(); }
   S.ask = false;
@@ -1978,23 +2025,23 @@ function renderSy(){
   if (S.zip && !busy) h += `<div class="sy-note ok"><b>انحفظت النسخة الكاملة ✓</b> ${nFiles(S.zip.files)} من مجلد «${esc(S.zip.folder)}» كما كان ${esc(dtfmt.format(new Date(S.zip.at)))}. فك الضغط ويرجع لك المجلد.</div>`;
   if (r && S.busy !== "compare"){
     const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, todo = r.changes.length - dup, nw = todo - ch, risky = r.changes.filter(f => f.risk).length, late = r.behind > 0 || r.stale.length > 0;
-    if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى. ما حددت شي للرفع.</div>`;
+    if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى. ما حددت شي للرفع.${r.inner ? `<div style="margin-top:8px"><button type="button" class="btn sm" data-act="inner" ${dis}>استخدم المجلد الداخلي <bdi>${esc(r.inner)}</bdi></button> يطابق المستودع.</div>` : ""}</div>`;
     if (F.pub) h += `<div class="sy-note err"><b>هذا المستودع عام والكل يشوفه،</b> فما أرفع له المفاتيح ولا النسخة الكاملة، ولو حذفت المجلد بتضيع. <button type="button" class="linkbtn" data-act="priv" ${dis}>استخدم مستودع خاص بدلاً منه</button></div>`;
     if (!r.files.length && !r.extra.length) h += `<div class="sy-note warn"><b>ما لقيت ملفات في المجلد.</b></div>`;
     if (late) h += `<div class="sy-note warn"><b>جهازك متأخر عن GitHub${r.behind > 0 ? ` بـ${r.more ? "أكثر من " : ""}${r.behind} تحديث` : ""}.</b> ${r.stale.length ? `${nFiles(r.stale.length)} على جهازك نسخ قديمة، وما حددتها للرفع. ` : ""}${todo ? "" : "ما عندك تعديلات ناقصة على GitHub. "}حدّث مجلدك من GitHub قبل ما تكمل شغلك عليه.</div>`;
-    if (r.files.length || r.extra.length){
+    if (!r.odd && (r.files.length || r.extra.length)){
       const has = !!((F.at||{ devices:{} }).devices[deviceId]), roots = new Set(F.pending.map(f => f.root)), only = r.extra.filter(x => x.kind !== "git" && roots.has(x.path));
       const nOnly = only.reduce((s, x) => s + x.n, 0), keys = only.some(x => x.kind === "secret"), copyOk = !F.pub && !F.pending.length;
       if (todo) h += `<div class="sy-note warn"><b>السورس: ${nFiles(todo)} على جهازك مو على GitHub.</b> ${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
       else if (r.same.length && !late && !bad.length) h += `<div class="sy-note ok"><b>السورس محفوظ كله على GitHub ✓</b>${copyOk ? " والنسخة الكاملة محدّثة، حتى المفاتيح." : ""}${dup ? ` فيه ${nFiles(dup)} مكرر عندك وموجود على GitHub، فما حددته.` : ""}</div>`;
       if (bad.length) h += `<div class="sy-note warn"><b>${nFiles(bad.length)} ما قدرت أقرأها.</b> راجعها تحت قبل ما تحذف المجلد.</div>`;
-      if (!F.pub && F.pending.length) h += `<div class="sy-note"><b>النسخة الكاملة: ${has ? "أقدم من جهازك" : "ما سويتها من هذا الجهاز بعد"}.</b> ${nOnly ? `فيها ${nFiles(nOnly)} خارج السورس${keys ? " (منها المفاتيح)" : ""} بدون نسخة محدّثة على GitHub. ` : has ? "" : "هي نسخة احتياطية من المجلد كله. "}حجم الرفع <bdi dir="ltr">${fmtSize(F.size)}</bdi>.</div>`;
+      if (!F.pub && F.pending.length) h += `<div class="sy-note"><b>النسخة الكاملة: ${has ? "أقدم من جهازك" : "ما سويتها من هذا الجهاز بعد"}.</b> ${nOnly ? `فيها ${nFiles(nOnly)} خارج السورس${keys ? " (منها المفاتيح)" : ""} بدون نسخة محدّثة على GitHub. ` : has ? "" : "هي نسخة احتياطية من المجلد كله. "}حجم الرفع <bdi dir="ltr">${fmtSize(F.size)}</bdi>.${r.worktrees ? ` ما تشمل ${r.worktrees === 1 ? "نسخة عمل داخلية" : r.worktrees + " نسخ عمل داخلية"} لأنها محفوظة على GitHub.` : ""}</div>`;
     }
     if (F.size > 2 * 1024 ** 3) h += `<div class="sy-note warn">الحجم <bdi dir="ltr">${fmtSize(F.size)}</bdi> كبير وبياخذ وقت. GitHub ينصح ما يتعدى المستودع 10 جيجا.</div>`;
     if (risky) h += `<div class="sy-note warn"><b>انتبه:</b> ${nFiles(risky)} بدون تحديد، لأن نسخة GitHub تعدّلت بعد نسختك أو ما نعرف أيهم الأحدث. اضغط على اسم الملف وشوف الفرق قبل ما تحدده.</div>`;
     h += `<div class="sy-sum"><div><b>${ch}</b>معدّل على جهازك</div><div><b>${nw}</b>جديد على جهازك</div><div><b>${r.stale.length}</b>نسخة قديمة على جهازك</div><div><b>${r.gone.length}</b>على GitHub فقط</div><div><b>${r.same.length}</b>متطابق</div></div>`;
-    const RISK = { both:"تعدّل في المكانين", unknown:"ما نعرف الأحدث", old:"نسخة قديمة", removed:"انحذف من GitHub", moved:"نسخة قديمة من ملف في مجلد ثاني" };
-    const spot = f => f.to ? `<span class="bdg chg">يحدّث <bdi dir="ltr">${esc(f.to)}</bdi></span>` : f.dup ? `<span class="bdg">مكرر، موجود في <bdi dir="ltr">${esc(f.dup)}</bdi></span>` : "";
+    const RISK = { both:"تعدّل في المكانين", unknown:"ما نعرف الأحدث", old:"نسخة قديمة", removed:"انحذف من GitHub", moved:"نسخة قديمة من ملف ثاني" };
+    const spot = f => f.to ? `<span class="bdg chg">يحدّث <bdi dir="ltr">${esc(f.to)}</bdi></span>` : f.dup ? `<span class="bdg">مكرر، موجود في <bdi dir="ltr">${esc(f.dup)}</bdi></span>` : f.side ? `<span class="bdg">نسخة من <bdi dir="ltr">${esc(f.side)}</bdi></span>` : "";
     const row = f => `<div class="sy-file"><input type="checkbox" data-pick="${esc(f.path)}" ${S.sel.has(f.path) ? "checked" : ""} aria-label="رفع ${esc(f.path)}" ${dis}><button type="button" class="path" data-diff="${esc(f.path)}"><bdi dir="ltr">${esc(f.path)}</bdi></button>${f.risk ? `<span class="bdg risk">${RISK[f.risk]}</span>` : ""}${spot(f)}${["old", "removed", "moved"].includes(f.risk) || f.to || f.dup ? "" : `<span class="bdg ${f.status === "new" ? "new" : "chg"}">${f.status === "new" ? "جديد" : "معدّل"}</span>`}<span class="sz" dir="ltr">${fmtSize(f.size)}</span></div>`;
     if (r.changes.length) h += `<details class="sy-sec" data-k="ch" open><summary>ملفات للرفع (${r.changes.length})</summary><div class="sy-all"><button type="button" class="linkbtn" data-act="all">${risky ? "تحديد الآمن فقط" : "تحديد الكل"}</button> · <button type="button" class="linkbtn" data-act="none">إلغاء التحديد</button></div>${syList("ch", r.changes, row)}</details>`;
     if (r.stale.length) h += `<details class="sy-sec" data-k="old"><summary>نسخ قديمة على جهازك (${r.stale.length})</summary><p class="hint">GitHub عنده الأحدث، فما تحتاج ترفعها. لو حددت ملف منها يرجع GitHub للنسخة القديمة.</p>${syList("old", r.stale, row)}</details>`;
@@ -2020,12 +2067,12 @@ function renderSyFoot(){
   const label = [full && n.length && n.length === r.changes.length && !n.some(f => f.risk) ? "رفع كل شي" : n.length ? "رفع " + nFiles(n.length) + (full ? " والنسخة الكاملة" : "") : full ? "رفع النسخة الكاملة" : "", d ? "حذف " + nFiles(d) : ""].filter(Boolean).join(" و") || "رفع";
   if (S.ask && !S.busy){
     const cnt = k => n.filter(f => k.includes(f.risk)).length, old = cnt(["old"]), back = cnt(["removed", "moved"]), both = cnt(["both", "unknown"]);
-    foot.innerHTML = `<div class="sy-note err" role="alert" style="flex:1 1 100%"><b>متأكد؟</b> هذا بيغيّر النسخة الحالية على GitHub:<ul style="margin:4px 0 0;padding-inline-start:20px">${[old ? `ترجيع ${nFiles(old)} لنسخة أقدم` : "", back ? `ترجيع ${nFiles(back)} انحذفت أو انتقلت على GitHub` : "", both ? `استبدال ${nFiles(both)} ممكن يضيع معه تعديل موجود على GitHub` : "", ...n.filter(f => f.to).slice(0, 8).map(f => `تحديث <bdi dir="ltr">${esc(f.to)}</bdi> من نسختك <bdi dir="ltr">${esc(f.path)}</bdi>`), d ? `حذف ${nFiles(d)} من GitHub` : "", r.odd && n.length ? `رفع ${nFiles(n.length)} من مجلد ما يشبه المستودع` : ""].filter(Boolean).map(x => `<li>${x}</li>`).join("")}</ul></div>
+    foot.innerHTML = `<div class="sy-note err" role="alert" style="flex:1 1 100%"><b>متأكد؟</b> هذا بيغيّر النسخة الحالية على GitHub:<ul style="margin:4px 0 0;padding-inline-start:20px">${[old ? `ترجيع ${nFiles(old)} لنسخة أقدم` : "", back ? `ترجيع ${nFiles(back)} انحذفت أو انتقلت على GitHub` : "", both ? `استبدال ${nFiles(both)} ممكن يضيع معه تعديل موجود على GitHub` : "", ...n.filter(f => f.to).slice(0, 8).map(f => `تحديث <bdi dir="ltr">${esc(f.to)}</bdi> من نسختك <bdi dir="ltr">${esc(f.path)}</bdi>`), d ? `حذف ${nFiles(d)} من GitHub` : ""].filter(Boolean).map(x => `<li>${x}</li>`).join("")}</ul></div>
       <button type="button" class="btn" data-act="noask">إلغاء</button><button type="button" class="btn primary" data-act="upload">إيه، كمّل</button>`;
     return;
   }
-  foot.innerHTML = `<span class="hint">${pub ? `<label class="check"><input type="checkbox" id="syPub" ${S.pub ? "checked" : ""}> فاهم أن المستودع عام والكل يقدر يشوف الملفات</label>` : `<bdi dir="ltr">${fmtSize(n.reduce((s, f) => s + f.size, 0) + (r.full.size||0))}</bdi> إلى مستودع خاص 🔒`}${upKey ? ` · <button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع</button>` : ""}</span>
-    <button type="button" class="btn primary" data-act="upload" ${S.busy || !(n.length || d || full) || (pub && !S.pub) ? "disabled" : ""}>${ICONS.upload} ${esc(src.repo ? label : "إنشاء المستودع و" + label)}</button>`;
+  foot.innerHTML = `<span class="hint">${pub ? `<label class="check"><input type="checkbox" id="syPub" ${S.pub ? "checked" : ""}> فاهم أن المستودع عام والكل يقدر يشوف الملفات</label>` : `<bdi dir="ltr">${fmtSize(n.reduce((s, f) => s + f.size, 0) + (r.full.size||0))}</bdi> إلى مستودع خاص 🔒`}${r.odd ? ` <label class="check"><input type="checkbox" id="syOdd" ${S.odd ? "checked" : ""}> متأكد أن هذا مجلد المشروع</label>` : ""}${upKey ? ` · <button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع</button>` : ""}</span>
+    <button type="button" class="btn primary" data-act="upload" ${S.busy || !(n.length || d || full) || (pub && !S.pub) || (r.odd && !S.odd) ? "disabled" : ""}>${ICONS.upload} ${esc(src.repo ? label : "إنشاء المستودع و" + label)}</button>`;
 }
 async function showDiff(btn, path){
   const row = btn.closest(".sy-file"), open = row.nextElementSibling;
@@ -2049,7 +2096,12 @@ $("#syBody").addEventListener("click", async e => {
   if (b.dataset.src) return pickSource(b.dataset.src);
   if (a === "folder") return chooseFolder();
   if (a === "compare") return runCompare();
-  if (a === "all" || a === "none"){ S.sel = new Set(a === "all" ? S.res.changes.filter(f => !f.risk).map(f => f.path) : []); S.ask = false; return renderSy(); }
+  if (a === "inner"){
+    try{ let d = S.dir; for (const x of S.res.inner.split("/")) d = await d.getDirectoryHandle(x); S.dir = d; S.base = {}; await idb.set(src.id, { v:2, handle:d }); }
+    catch(e){ S.err = "ما قدرت أفتح المجلد: " + e.message; return renderSy(); }
+    return runCompare();
+  }
+  if (a === "all" || a === "none"){ S.sel = new Set(a === "all" ? S.res.changes.filter(f => !f.risk && !f.side).map(f => f.path) : []); S.ask = false; return renderSy(); }
   if (a === "addsrc"){ const s = newSource("", suggestName(p)); p.sources.push(s); return pickSource(s.id); }
   if (a === "priv"){ if (p.sources.some(s => s !== src && !s.repo)) return pickSource(p.sources.find(s => !s.repo).id); src.repo = ""; src.last = null; src.newName = suggestName(p, S.dir && S.dir.name); S.base = {}; await idb.set(src.id, { handle:S.dir }); save(); render(); return S.dir ? runCompare() : renderSy(); }
   if (a === "dl"){
@@ -2082,7 +2134,7 @@ $("#syBody").addEventListener("submit", async e => {
   LS.set("pd.upkey", upKey); S.needKey = false;
   if (S.res) runUpload(); else renderSy();
 });
-$("#syFoot").addEventListener("change", e => { if (e.target.id === "syPub"){ S.pub = e.target.checked; renderSyFoot(); } });
+$("#syFoot").addEventListener("change", e => { if (e.target.id === "syPub"){ S.pub = e.target.checked; renderSyFoot(); } if (e.target.id === "syOdd"){ S.odd = e.target.checked; renderSyFoot(); } });
 $("#syFoot").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b || b.disabled) return;
   if (b.dataset.act === "upload") runUpload();
