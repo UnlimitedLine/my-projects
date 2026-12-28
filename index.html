@@ -2044,7 +2044,7 @@ function renderSy(){
     if (d.failed.length) h += `<div class="sy-note err"><b>${nFiles(d.failed.length)} ما انرفعت:</b>${d.failed.slice(0, 50).map(x => `<div><bdi dir="ltr">${esc(x.path)}</bdi> (${esc(x.why)})</div>`).join("")}</div>`; }
   if (S.zip && !busy) h += `<div class="sy-note ok"><b>انحفظت النسخة الكاملة ✓</b> ${nFiles(S.zip.files)} من مجلد «${esc(S.zip.folder)}» كما كان ${esc(dtfmt.format(new Date(S.zip.at)))}. فك الضغط ويرجع لك المجلد.</div>`;
   if (r && S.busy !== "compare"){
-    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, kept = r.changes.filter(f => f.branch), todo = r.changes.length - dup - kept.length, nw = r.changes.length - dup - ch, risky = r.changes.filter(f => f.risk).length, late = r.behind > 0 || r.stale.some(f => f.risk === "old");
+    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, kept = r.changes.filter(f => f.branch), todo = r.changes.length - dup - kept.length, nw = r.changes.length - dup - ch, risky = r.changes.filter(f => f.risk && !f.branch).length, late = r.behind > 0 || r.stale.some(f => f.risk === "old");
     if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى. ما حددت شي للرفع.${r.inner ? `<div style="margin-top:8px"><button type="button" class="btn sm" data-act="inner" ${dis}>استخدم المجلد الداخلي <bdi>${esc(r.inner)}</bdi></button> يطابق المستودع.</div>` : ""}</div>`;
     if (F.pub) h += `<div class="sy-note err"><b>هذا المستودع عام والكل يشوفه،</b> فما أرفع له المفاتيح ولا النسخة الكاملة، ولو حذفت المجلد بتضيع. <button type="button" class="linkbtn" data-act="priv" ${dis}>استخدم مستودع خاص بدلاً منه</button></div>`;
     if (!r.files.length && !r.extra.length) h += `<div class="sy-note warn"><b>ما لقيت ملفات في المجلد.</b></div>`;
@@ -2122,7 +2122,7 @@ $("#syBody").addEventListener("click", async e => {
     catch(e){ S.err = "ما قدرت أفتح المجلد: " + e.message; return renderSy(); }
     return runCompare();
   }
-  if (a === "all" || a === "none"){ S.sel = new Set(a === "all" ? S.res.changes.filter(f => !f.risk && !f.side).map(f => f.path) : []); S.ask = false; return renderSy(); }
+  if (a === "all" || a === "none"){ S.sel = new Set(a === "all" ? S.res.changes.filter(f => !f.risk && !f.dup && !f.side).map(f => f.path) : []); S.ask = false; return renderSy(); }
   if (a === "addsrc"){ const s = newSource("", suggestName(p)); p.sources.push(s); return pickSource(s.id); }
   if (a === "priv"){ if (p.sources.some(s => s !== src && !s.repo)) return pickSource(p.sources.find(s => !s.repo).id); src.repo = ""; src.last = null; src.newName = suggestName(p, S.dir && S.dir.name); S.base = {}; await idb.set(src.id, { handle:S.dir }); save(); render(); return S.dir ? runCompare() : renderSy(); }
   if (a === "dl"){
