@@ -1675,7 +1675,9 @@ async function compareFolder(src, dir, base){
   for (const [d, n] of fits) if (n >= remote.files.size * 0.5 && n > (fits.get(inner) || 0)) inner = d;
   const isOld = f => ["old", "removed", "moved"].includes(f.risk);
   const differ = files.filter(f => f.status === "new" || f.status === "changed").sort((a, b) => (a.status === b.status ? 0 : a.status === "changed" ? -1 : 1) || (a.path < b.path ? -1 : 1));
-  return { remote, files, skipped, extra, full, same, gone, hidden, differ, links, behind:hist.behind, more:hist.more,
+  // uploading from here moves GitHub ahead of the folder's git record, yet the folder still holds everything: that is not behind
+  const lacks = differ.some(f => isOld(f) || f.risk === "both") || gone.some(g => g.elsewhere);
+  return { remote, files, skipped, extra, full, same, gone, hidden, differ, links, behind:hist.behind, more:hist.more, lacks,
     changes:differ.filter(f => !isOld(f)), stale:differ.filter(isOld),
     worktrees, odd, inner };
 }
@@ -2047,7 +2049,7 @@ function renderSy(){
     if (d.failed.length) h += `<div class="sy-note err"><b>${nFiles(d.failed.length)} ما انرفعت:</b>${d.failed.slice(0, 50).map(x => `<div><bdi dir="ltr">${esc(x.path)}</bdi> (${esc(x.why)})</div>`).join("")}</div>`; }
   if (S.zip && !busy) h += `<div class="sy-note ok"><b>انحفظت النسخة الكاملة ✓</b> ${nFiles(S.zip.files)} من مجلد «${esc(S.zip.folder)}» كما كان ${esc(dtfmt.format(new Date(S.zip.at)))}. فك الضغط ويرجع لك المجلد.</div>`;
   if (r && S.busy !== "compare"){
-    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, kept = r.changes.filter(f => f.branch), todo = r.changes.length - dup - kept.length, nw = r.changes.length - dup - ch, risky = r.changes.filter(f => f.risk && !f.branch).length, late = r.behind > 0 || r.stale.some(f => f.risk === "old");
+    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, kept = r.changes.filter(f => f.branch), todo = r.changes.length - dup - kept.length, nw = r.changes.length - dup - ch, risky = r.changes.filter(f => f.risk && !f.branch).length, late = r.behind > 0 && r.lacks || r.stale.some(f => f.risk === "old");
     if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى. ما حددت شي للرفع.${r.inner ? `<div style="margin-top:8px"><button type="button" class="btn sm" data-act="inner" ${dis}>استخدم المجلد الداخلي <bdi>${esc(r.inner)}</bdi></button> يطابق المستودع.</div>` : ""}</div>`;
     if (F.pub) h += `<div class="sy-note err"><b>هذا المستودع عام والكل يشوفه،</b> فما أرفع له المفاتيح ولا النسخة الكاملة، ولو حذفت المجلد بتضيع. <button type="button" class="linkbtn" data-act="priv" ${dis}>استخدم مستودع خاص بدلاً منه</button></div>`;
     if (!r.files.length && !r.extra.length) h += `<div class="sy-note warn"><b>ما لقيت ملفات في المجلد.</b></div>`;
@@ -2058,7 +2060,7 @@ function renderSy(){
       if (todo) h += `<div class="sy-note warn"><b>السورس: ${nFiles(todo)} على جهازك مو على GitHub.</b> ${kept.length ? `و${nFiles(kept.length)} محفوظة في فرع ثاني، فما حددتها. ` : ""}${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
       else if (kept.length) h += `<div class="sy-note ok"><b>شغلك محفوظ على GitHub ✓</b> منه ${nFiles(kept.length)} في فرع <bdi dir="ltr">${esc([...new Set(kept.map(f => f.branch))].join(", "))}</bdi>، مو في الفرع الرئيسي، فما حددتها. حددها إذا تبغاها في الرئيسي.</div>`;
       else if (r.same.length && !late && !bad.length) h += `<div class="sy-note ok"><b>السورس محفوظ كله على GitHub ✓</b>${copyOk ? " والنسخة الكاملة محدّثة، حتى المفاتيح." : ""}${dup ? ` فيه ${nFiles(dup)} مكرر عندك وموجود على GitHub، فما حددته.` : ""}${r.stale.length ? ` وفيه ${nFiles(r.stale.length)} عندك من نسخ قديمة محفوظة في سجل GitHub، فما يحتاج رفع.` : ""}</div>`;
-      if (bad.length) h += `<div class="sy-note warn"><b>${nFiles(bad.length)} ما قدرت أقرأها.</b> راجعها تحت قبل ما تحذف المجلد.</div>`;
+      if (bad.length) h += `<div class="sy-note warn"><b>${bad.length === 1 ? "ملف واحد ما قدرت أقرأه" : `${nFiles(bad.length)} ما قدرت أقرأها`}.</b> راجع القائمة تحت قبل ما تحذف المجلد.</div>`;
       if (!F.pub && F.pending.length) h += `<div class="sy-note"><b>النسخة الكاملة: ${has ? "أقدم من جهازك" : "ما سويتها من هذا الجهاز بعد"}.</b> ${nOnly ? `فيها ${nFiles(nOnly)} خارج السورس${keys ? " (منها المفاتيح)" : ""} بدون نسخة محدّثة على GitHub. ` : has ? "" : "هي نسخة احتياطية من المجلد كله. "}حجم الرفع <bdi dir="ltr">${fmtSize(F.size)}</bdi>.${r.worktrees ? ` ما تشمل ${r.worktrees === 1 ? "نسخة عمل داخلية" : r.worktrees + " نسخ عمل داخلية"} لأنها محفوظة على GitHub.` : ""}</div>`;
     }
     if (F.size > 2 * 1024 ** 3) h += `<div class="sy-note warn">الحجم <bdi dir="ltr">${fmtSize(F.size)}</bdi> كبير وبياخذ وقت. GitHub ينصح ما يتعدى المستودع 10 جيجا.</div>`;
