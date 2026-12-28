@@ -290,6 +290,7 @@ dialog.wide[open]{display:flex;flex-direction:column}
 .sy-row .k{font-size:12.5px;color:var(--muted);flex:0 0 92px}
 .sy-row .v{flex:1 1 220px;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere}
 .sy-row select,.sy-row input{border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:7px 10px;max-width:100%;min-width:0;flex:1 1 180px}
+  .sy-drop{border:2px dashed var(--line,#8888);border-radius:14px;padding:34px 16px;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center}.sy-drop.on{outline:3px solid currentColor}
 .sy-note{border-radius:12px;padding:10px 14px;font-size:13.5px;border:1px solid var(--line);background:var(--surface-2)}
 .sy-note.ok{background:var(--fresh-soft);border-color:transparent;color:var(--fresh)}
 .sy-note.warn{background:var(--warm-soft);border-color:transparent;color:color-mix(in srgb,var(--warm) 70%,var(--ink))}
@@ -361,6 +362,7 @@ dialog.wide[open]{display:flex;flex-direction:column}
     </div>
     <div class="actions">
       <button class="btn" id="btnSync" type="button">⟳ تحديث</button>
+      <button class="btn" id="btnLink" type="button">📁 ربط المجلدات</button>
       <button class="btn icon" id="btnSettings" type="button" aria-label="الإعدادات" title="الإعدادات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
       <button class="btn primary" id="btnAdd" type="button">＋ مشروع جديد</button>
     </div>
@@ -436,6 +438,14 @@ dialog.wide[open]{display:flex;flex-direction:column}
   </div>
   <div class="sy-b" id="syBody"></div>
   <div class="sy-f" id="syFoot"></div>
+</dialog>
+
+<dialog class="modal wide" id="dlgLink" aria-labelledby="lkTitle">
+  <div class="sy-h">
+    <div><h3 id="lkTitle">ربط مجلدات جهازك بالمستودعات</h3><div class="hint">كل مجلد ينربط بالمستودع اللي طلع منه، بدون ما يرفع شي.</div></div>
+    <button type="button" class="btn ghost sm" id="lkClose" aria-label="إغلاق">✕</button>
+  </div>
+  <div class="sy-b" id="lkBody"></div>
 </dialog>
 
 <dialog class="modal" id="dlgType">
@@ -1099,6 +1109,16 @@ $("#formSettings").onsubmit = e => {
 /* ---------- Events ---------- */
 $("#btnAdd").onclick = () => openProject(null);
 $("#btnSync").onclick = () => sync();
+$("#btnLink").onclick = () => { if (!linking) renderLink(null, "showDirectoryPicker" in window ? "" : "هذا المتصفح ما يدعم ربط المجلدات. افتح الصفحة من Edge أو Chrome على الكمبيوتر."); $("#dlgLink").showModal(); };
+$("#lkClose").onclick = () => $("#dlgLink").close();
+$("#lkBody").onclick = e => { if (e.target.id === "lkPick") runLink(async () => [await window.showDirectoryPicker({ mode:"read" })]); };
+$("#dlgLink").ondragover = e => { e.preventDefault(); const z = $("#lkDrop"); if (z) z.classList.add("on"); };
+$("#dlgLink").ondragleave = () => { const z = $("#lkDrop"); if (z) z.classList.remove("on"); };
+$("#dlgLink").ondrop = e => {
+  e.preventDefault(); if (linking) return;
+  const got = [...e.dataTransfer.items].filter(i => i.kind === "file" && i.getAsFileSystemHandle).map(i => i.getAsFileSystemHandle()); // must be read before the event ends
+  runLink(() => Promise.all(got));
+};
 ["#q","#fKind","#sort","#showHidden"].forEach(s => $(s).addEventListener("input", render));
 $("#board").addEventListener("click", e => {
   if (e.target.closest("a")) return;
@@ -1374,6 +1394,89 @@ const newSource = (repo, name) => ({ id:uid(), repo:repo||"", newName:name||"", 
 function ensureSources(p){
   if (!(p.sources||[]).length){ const g = guessSources(p); p.sources = g.length ? g.map(r => newSource(r)) : [newSource("", suggestName(p))]; }
   return p.sources;
+}
+/* Linking many folders at once. The repo comes from the folder's git record, or from the repo whose top level looks like the folder. */
+async function originOf(dir){
+  try{
+    const text = await (await (await (await dir.getDirectoryHandle(".git")).getFileHandle("config")).getFile()).text();
+    const part = text.split(/^\s*\[/m).find(x => /^remote "origin"\]/.test(x)) || "", m = part.match(/^\s*url\s*=\s*\S*github\.com[/:]([^/\s]+)\/([^\s]+?)(?:\.git)?\/?\s*$/m);
+    return m ? m[1] + "/" + m[2] : "";
+  }catch{ return ""; }
+}
+async function linkFolders(dirs, say){
+  const out = [], roots = new Map(), mine = full => Object.keys(cache.repos).find(r => r.toLowerCase() === full.toLowerCase());
+  const byGit = async dir => {
+    const url = await originOf(dir); if (!url) return "";
+    if (mine(url)) return mine(url);
+    try{ return mine((await ghs(`/repos/${url}`)).full_name) || ""; }catch(e){ if (e.status === 401) throw e; return ""; } // renamed on GitHub
+  };
+  const byLook = async (dir, least) => {
+    const here = new Set(); for await (const h of dir.values()) here.add(h.name);
+    if (here.size < least) return "";
+    let best = "", top = 0;
+    for (const [full, m] of Object.entries(cache.repos)){
+      if (!m.private || m.fork || m.disabled) continue;
+      if (!roots.has(full)) try{ roots.set(full, (await ghs(`/repos/${full}/git/trees/${encodeURIComponent(m.branch || "HEAD")}`)).tree.map(x => x.path)); }catch(e){ if (e.status === 401) throw e; roots.set(full, []); }
+      const names = roots.get(full), hit = names.filter(n => here.has(n)).length, score = hit / Math.max(names.length, 1);
+      if (hit >= least && score >= 0.6 && score > top){ best = full; top = score; }
+    }
+    return best;
+  };
+  const done = async (dir, name, repo) => out.push({ name, repo, project:(await linkOne(dir, repo)).name });
+  for (const dir of dirs){
+    say(dir.name);
+    let repo = await byGit(dir) || await byLook(dir, 3);
+    if (repo){ await done(dir, dir.name, repo); continue; }
+    let found = 0, n = 0; // a folder that only holds project folders
+    for await (const h of dir.values()){
+      if (h.kind !== "directory" || h.name.startsWith(".") || h.name === "node_modules" || ++n > 40) continue;
+      repo = await byGit(h) || await byLook(h, 5); if (repo){ found++; await done(h, dir.name + "/" + h.name, repo); }
+    }
+    if (!found) out.push({ name:dir.name, repo:"" });
+  }
+  save(); render();
+  return out;
+}
+const plainName = x => String(x||"").split("/").pop().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "").replace(/(source|backend|app|bot)$/, "");
+async function linkOne(dir, repo){
+  const has = p => p.repos.includes(repo) || (p.sources||[]).some(s => s.repo === repo), own = state.projects.filter(has);
+  let p = own.find(x => !x.auto);
+  if (!p){ // a repo made lately has an automatic entry of its own: put it with the project of the same name
+    const same = state.projects.filter(x => !x.auto && [x.name, ...x.repos].some(n => plainName(n) && plainName(n) === plainName(repo)));
+    p = same.length === 1 ? same[0] : own[0];
+    if (!p) state.projects.push(p = { id:uid(), name:repo.split("/")[1], kind:"", desc:"", url:"", repos:[], platforms:[], hidden:false, auto:true });
+  }
+  if (!p.repos.includes(repo)) p.repos.push(repo);
+  state.projects = state.projects.filter(x => x === p || !(x.auto && x.repos.length && x.repos.every(r => r === repo)));
+  state.ignoredRepos = state.ignoredRepos.filter(r => r !== repo);
+  ensureSources(p);
+  let src = p.sources.find(s => s.repo === repo); if (!src) src = newSource(repo);
+  const rest = [];
+  for (const s of p.sources) if (s !== src && s.repo){ // the same folder tied to another repo was a wrong link
+    const h = (await idb.get(s.id)).handle; let same = false; try{ same = !!h && await h.isSameEntry(dir); }catch{}
+    if (same) await idb.set(s.id, {}); rest.push(s);
+  }
+  p.sources = [src, ...rest];
+  const old = await idb.get(src.id); let same = false; try{ same = !!old.handle && await old.handle.isSameEntry(dir); }catch{}
+  await idb.set(src.id, Object.assign(same && old.v === 2 ? old : { v:2 }, { handle:dir }));
+  return p;
+}
+let linking = false;
+function renderLink(rows, note){
+  $("#lkBody").innerHTML = `<div class="sy-drop" id="lkDrop">${linking ? `<b>${esc(note || "جاري الربط…")}</b>` : `<b>اسحب مجلدات مشاريعك كلها وأفلتها هنا</b><span class="hint">افتح سطح المكتب، حدد المجلدات مع زر Ctrl، واسحبها مرة وحدة.</span><button type="button" class="btn sm" id="lkPick">أو اختر مجلد واحد</button>`}</div>`
+    + (!linking && note ? `<div class="sy-note err">${esc(note)}</div>` : "")
+    + (rows ? `<div class="sy-sec" style="margin-top:12px">${rows.map(x => `<div class="sy-file"><span class="path"><bdi>${esc(x.name)}</bdi></span>${x.repo ? `<span class="bdg new">${esc(x.project)}</span><span class="sz"><bdi dir="ltr">${esc(x.repo.split("/")[1])}</bdi> ✓</span>` : `<span class="bdg risk">ما لقيت له مستودع</span>`}</div>`).join("")}</div>` : "");
+}
+async function runLink(get){
+  if (linking) return; linking = true; renderLink(null, "جاري قراءة المجلدات…");
+  let rows = null, note = "";
+  try{
+    const dirs = (await get()).filter(h => h && h.kind === "directory");
+    if (!dirs.length) note = "ما وصلني أي مجلد.";
+    else if (!Object.keys(cache.repos).length) note = "قائمة المستودعات ما تحمّلت بعد. اضغط «تحديث» وجرّب مرة ثانية.";
+    else rows = await linkFolders(dirs, n => renderLink(null, "جاري ربط: " + n));
+  }catch(e){ if (e.name !== "AbortError") note = e.message; }
+  linking = false; renderLink(rows, note);
 }
 // only uploads made from this page. A push from anywhere else shows separately, as the repo's last update
 function lastUpload(p){
