@@ -1262,7 +1262,7 @@ const idb = {
 };
 let upKey = LS.get("pd.upkey", "");
 const UPKEY_URL = "https://github.com/settings/personal-access-tokens/new?" + new URLSearchParams({ name:"my-projects-upload", description:"Upload project files from the My Projects dashboard", expires_in:"366", contents:"write", workflows:"write" });
-const MAX_FILE = 100 * 1024 * 1024;
+const MAX_FILE = 40 * 1024 * 1024; // GitHub takes 40 MB in one call and refuses 45; bigger files go to the full copy, in slices
 const SECRET = n => (/^\.env(\..+)?$/i.test(n) && !/\.(example|sample|template|dist)$/i.test(n)) || /\.(pem|key|p8|p12|pfx|jks|keystore|ppk)$/i.test(n) || /^(key\.properties|id_(rsa|dsa|ecdsa|ed25519)|(service-?account|credentials?|client_secret).*\.json|\.npmrc|\.netrc|\.git-credentials|[\w.-]*tokens?\.txt)$/i.test(n);
 // Things tools create again by themselves. Only these are left out; being in .gitignore doesn't count, since keys and databases are listed there too.
 const GENDIR = new Set(["node_modules",".playwright-mcp","android-sdk","win-unpacked","win-ia32-unpacked","win-arm64-unpacked","linux-unpacked","bower_components",".gradle",".kotlin",".cxx",".externalNativeBuild",".dart_tool",".pub-cache","ephemeral","__pycache__",".venv","venv",".tox",".pytest_cache",".mypy_cache",".ruff_cache",".next",".nuxt",".output",".svelte-kit",".turbo",".parcel-cache",".angular",".expo",".cache","Pods","DerivedData",".vs","coverage",".nyc_output"]);
@@ -1933,7 +1933,7 @@ let S = null;
 const syP = () => state.projects.find(p => p.id === S.pid);
 const sySrc = () => { const p = syP(); return p && p.sources.find(s => s.id === S.sid); };
 const KEPT = {
-  secret:["🔑", "أسرار ومفاتيح"], ignored:["🗄️", "ملفات يستثنيها المشروع من السورس، مثل قواعد البيانات والإعدادات"], big:["📦", "أكبر من 100 ميجا"],
+  secret:["🔑", "أسرار ومفاتيح"], ignored:["🗄️", "ملفات يستثنيها المشروع من السورس، مثل قواعد البيانات والإعدادات"], big:["📦", "أكبر من 40 ميجا، وGitHub ما يقبلها مع السورس من المتصفح"],
   git:["🕘", "سجل git المحلي بفروعه وتعديلاته المحفوظة"], nested:["📁", "نسخ عمل ومشاريع داخل المجلد"], spare:["🗂️", "نسخ احتياطية قديمة ومخرجات Claude"], submodule:["🔗", "مستودعات داخلية"], gen:["♻️", "ملفات متولدة اخترت حفظها"],
 };
 function syProg(text, pct){
