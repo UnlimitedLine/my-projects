@@ -1537,14 +1537,38 @@ async function readHistory(remote, dir, files){
   return h;
 }
 // old: an earlier GitHub version. removed: deleted on GitHub. both: changed in both places. unknown: no way to tell which is newer.
-// moved: the same file is already on GitHub in another folder, and this folder lacks updates.
-function riskOf(f, r, known, hist, twins){
+// matchElsewhere adds moved: an earlier version of a file GitHub keeps in another folder.
+function riskOf(f, r, known, hist){
   const at = hist.at && hist.at.get(f.path), past = hist.past.get(f.path);
   const wasHere = isOne(f, known) || isOne(f, at) || !!past && (past.has(f.sha) || past.has(f.lfSha));
-  if (!r) return wasHere ? "removed" : known || at || past ? "both" : hist.behind && f.size && twins.has(f.path.split("/").pop() + " " + (f.lfSha || f.sha)) ? "moved" : "";
+  if (!r) return wasHere ? "removed" : known || at || past ? "both" : "";
   if (wasHere) return "old";
   if (r.sha === known || r.sha === at) return "";
   return known || at ? "both" : "unknown";
+}
+
+/* A new file here that GitHub keeps under another path. A shared name proves nothing (index.html), so it takes the same content,
+   a rename in the history, or an identical copy seen in an earlier comparison (links).
+   dup: GitHub already has it there. to: the file there that this newer copy updates. */
+function matchElsewhere(files, remote, map, links, hist){
+  const local = new Map(files.map(f => [f.path, f])), dirs = new Set([""]), names = new Map(), found = {};
+  const dirOf = p => p.slice(0, p.lastIndexOf("/") + 1), nameOf = p => p.split("/").pop();
+  for (const p of remote.files.keys()){ for (let d = dirOf(p); d; d = dirOf(d.slice(0, -1))) dirs.add(d); const n = nameOf(p); names.set(n, (names.get(n) || []).concat(p)); }
+  for (const f of files){
+    if (f.status !== "new" || !f.size) continue;
+    const was = map[f.path] || (hist.at && hist.at.get(f.path)), link = links[f.path];
+    if (f.risk === "both" && was){
+      const to = [...remote.files.keys()].filter(p => !(hist.at && hist.at.has(p)) && (remote.files.get(p).sha === was || (hist.past.get(p) && hist.past.get(p).has(was))));
+      if (to.length === 1){ f.to = to[0]; if (remote.files.get(f.to).sha === was) f.risk = ""; }
+    } else if (!f.risk && dirs.has(dirOf(f.path))){ // a whole new folder is new work, even when some of its files are copies
+      const twins = (names.get(nameOf(f.path)) || []).filter(p => isOne(f, remote.files.get(p).sha)), there = link && remote.files.get(link.to);
+      if (twins.length){ f.dup = twins[0]; if (twins.length === 1) found[f.path] = { to:twins[0], sha:remote.files.get(twins[0]).sha }; }
+      else if (there && isOne(f, link.sha)) f.risk = "moved";
+      else if (there){ f.to = link.to; if (there.sha !== link.sha) f.risk = "both"; }
+    }
+  }
+  for (const f of files) if (f.to && ((local.get(f.to) || {}).status === "changed" && !local.get(f.to).risk || files.some(o => o !== f && o.to === f.to))) f.risk = "both";
+  return found;
 }
 
 async function compareFolder(src, dir, base){
@@ -1568,8 +1592,9 @@ async function compareFolder(src, dir, base){
   for (const f of files){
     f.lf = lfRepo && !!f.lfSha; // the repo keeps LF line endings (git on Windows), so upload the same way
   }
-  const hist = await readHistory(remote, dir, files), twins = new Set([...remote.files].map(([p, x]) => p.split("/").pop() + " " + x.sha));
-  for (const f of files) if (f.status === "new" || f.status === "changed") f.risk = riskOf(f, remote.files.get(f.path), map[f.path], hist, twins);
+  const hist = await readHistory(remote, dir, files);
+  for (const f of files) if (f.status === "new" || f.status === "changed") f.risk = riskOf(f, remote.files.get(f.path), map[f.path], hist);
+  const links = matchElsewhere(files, remote, map, base.links || {}, hist);
   const seen = new Set(files.map(f => f.path)), un = skipped.filter(s => s.kind === "unreadable").concat(extra.filter(x => x.kind === "big"));
   const gone = [], hidden = [];
   for (const [path, r] of remote.files){
@@ -1582,7 +1607,7 @@ async function compareFolder(src, dir, base){
   const overlap = files.filter(f => f.status === "same" || f.status === "changed").length;
   const isOld = f => ["old", "removed", "moved"].includes(f.risk);
   const differ = files.filter(f => f.status === "new" || f.status === "changed").sort((a, b) => (a.status === b.status ? 0 : a.status === "changed" ? -1 : 1) || (a.path < b.path ? -1 : 1));
-  return { remote, files, skipped, extra, full, same, gone, hidden, differ, behind:hist.behind, more:hist.more,
+  return { remote, files, skipped, extra, full, same, gone, hidden, differ, links, behind:hist.behind, more:hist.more,
     changes:differ.filter(f => !isOld(f)), stale:differ.filter(isOld),
     odd:remote.files.size >= 5 && overlap < remote.files.size * 0.2 };
 }
@@ -1846,7 +1871,7 @@ async function pickSource(sid){
   S = { pid:S.pid, sid }; const me = S;
   const rec = await idb.get(sid); if (S !== me) return;
   // records before v2 counted files the folder never had, so they are not trusted
-  S.dir = rec.handle || null; S.base = rec.v === 2 ? { commit:rec.commit, map:rec.map } : {}; renderSy();
+  S.dir = rec.handle || null; S.base = rec.v === 2 ? { commit:rec.commit, map:rec.map, links:rec.links } : {}; renderSy();
   if (S.dir && sySrc().repo) try{ if (await S.dir.queryPermission({ mode:"read" }) === "granted" && S === me) runCompare(); }catch{}
 }
 function syReset(){ S.res = null; S.done = null; S.zip = null; S.err = ""; S.needKey = false; S.ask = false; }
@@ -1855,7 +1880,7 @@ async function chooseFolder(){
   catch(e){ if (e.name !== "AbortError"){ S.err = "ما قدرت أفتح المجلد: " + e.message; renderSy(); } return; }
   let same = false; try{ same = !!S.dir && await S.dir.isSameEntry(h); }catch{}
   S.dir = h; if (!same) S.base = {};
-  await idb.set(S.sid, { v:2, handle:h, commit:S.base.commit, map:S.base.map });
+  await idb.set(S.sid, { v:2, handle:h, commit:S.base.commit, map:S.base.map, links:S.base.links });
   const p = syP(), s = sySrc(); if (!s.repo && !s.newName) s.newName = suggestName(p, h.name);
   save(); runCompare();
 }
@@ -1870,8 +1895,8 @@ async function runCompare(done){
     if (res.remote.repo && res.remote.repo !== src.repo){ src.repo = res.remote.repo; attachRepo(syP(), src.repo); save(); }
     // files that match GitHub are a known common point for the next comparison
     const map = Object.assign({}, S.base.map); res.same.forEach(f => { map[f.path] = res.remote.files.get(f.path).sha; });
-    S.base = { commit:S.base.commit, map }; await idb.set(src.id, { v:2, handle:S.dir, commit:S.base.commit, map });
-    S.res = res; S.sel = new Set(res.odd ? [] : res.changes.filter(f => !f.risk).map(f => f.path)); S.del = false; S.pub = false; S.more = {};
+    S.base = { commit:S.base.commit, map, links:Object.assign({}, S.base.links, res.links) }; await idb.set(src.id, Object.assign({ v:2, handle:S.dir }, S.base));
+    S.res = res; S.sel = new Set(res.odd ? [] : res.changes.filter(f => !f.risk && !f.dup).map(f => f.path)); S.del = false; S.pub = false; S.more = {};
   }catch(e){ if (S === me) S.err = e.name === "NotFoundError" ? "ما لقيت المجلد على هذا الجهاز. يمكن انحذف أو انتقل، اختره من جديد." : e.message; }
   if (S === me){ S.busy = ""; renderSy(); }
 }
@@ -1879,7 +1904,9 @@ const syDels = () => S.del ? S.res.gone.filter(g => !g.elsewhere).map(g => g.pat
 async function runUpload(){
   if (!S || S.busy || !S.res) return;
   const p = syP(), src = sySrc(), res = S.res, dels = syDels(), picks = res.differ.filter(f => S.sel.has(f.path));
-  if ((dels.length || picks.some(f => f.risk) || (res.odd && picks.length)) && !S.ask){ S.ask = true; return renderSyFoot(); }
+  if ((dels.length || picks.some(f => f.risk || f.to) || (res.odd && picks.length)) && !S.ask){ S.ask = true; return renderSyFoot(); }
+  const goal = picks.map(f => f.to || f.path), twice = goal.find((g, i) => goal.indexOf(g) !== i);
+  if (twice){ S.ask = false; S.err = `فيه ملفين محددين يحدّثون نفس الملف على GitHub: ${twice}. خل واحد منهم بس.`; return renderSy(); }
   S.ask = false;
   if (!src.repo){
     const n = src.newName = ($("#syName") ? $("#syName").value : src.newName).trim();
@@ -1890,14 +1917,14 @@ async function runUpload(){
   let again = false; const startAt = new Date().toISOString();
   try{
     const remote = await prepareRepo(p, src, res), at = new Date().toISOString();
-    const r = picks.length || dels.length ? await uploadChanges(remote, picks, dels) : { commit:"", count:0, dels:0, failed:[], files:remote.files };
+    const r = picks.length || dels.length ? await uploadChanges(remote, picks.map(f => f.to ? Object.assign({}, f, { path:f.to }) : f), dels) : { commit:"", count:0, dels:0, failed:[], files:remote.files };
     const record = async () => {
       src.last = { at, commit:r.commit || remote.commit, files:r.count, folder:S.dir.name }; delete src.newName;
       cache.repos[src.repo] = Object.assign({ url:"https://github.com/" + src.repo, private:remote.private }, cache.repos[src.repo], { pushed_at:at });
       LS.set("pd.cache2", cache); attachRepo(p, src.repo); save();
-      const map = Object.assign({}, S.base.map); picks.forEach(f => { const g = r.files.get(f.path); if (g) map[f.path] = g.sha; });
+      const map = Object.assign({}, S.base.map); picks.forEach(f => { const g = !f.to && r.files.get(f.path); if (g) map[f.path] = g.sha; });
       dels.forEach(d => delete map[d]);
-      S.base = { commit:r.commit || remote.commit, map }; await idb.set(src.id, { v:2, handle:S.dir, commit:S.base.commit, map });
+      S.base = { commit:r.commit || remote.commit, map, links:S.base.links }; await idb.set(src.id, Object.assign({ v:2, handle:S.dir }, S.base));
     };
     if (r.commit) await record(); // the source part is in place even if the full backup fails after it
     if (!res.full.pub && (res.full.pending.length || res.full.drop.length)){ const f = await uploadFull(src.repo, res.full, S.dir.name, p.name); r.full = f.count; r.failed = r.failed.concat(f.failed); }
@@ -1950,19 +1977,25 @@ function renderSy(){
     if (d.failed.length) h += `<div class="sy-note err"><b>${nFiles(d.failed.length)} ما انرفعت:</b>${d.failed.slice(0, 50).map(x => `<div><bdi dir="ltr">${esc(x.path)}</bdi> (${esc(x.why)})</div>`).join("")}</div>`; }
   if (S.zip && !busy) h += `<div class="sy-note ok"><b>انحفظت النسخة الكاملة ✓</b> ${nFiles(S.zip.files)} من مجلد «${esc(S.zip.folder)}» كما كان ${esc(dtfmt.format(new Date(S.zip.at)))}. فك الضغط ويرجع لك المجلد.</div>`;
   if (r && S.busy !== "compare"){
-    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, nw = r.changes.length - ch, risky = r.changes.filter(f => f.risk).length, late = r.behind > 0 || r.stale.length > 0;
+    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, dup = r.changes.filter(f => f.dup).length, todo = r.changes.length - dup, nw = todo - ch, risky = r.changes.filter(f => f.risk).length, late = r.behind > 0 || r.stale.length > 0;
     if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى. ما حددت شي للرفع.</div>`;
     if (F.pub) h += `<div class="sy-note err"><b>هذا المستودع عام والكل يشوفه،</b> فما أرفع له المفاتيح ولا النسخة الكاملة، ولو حذفت المجلد بتضيع. <button type="button" class="linkbtn" data-act="priv" ${dis}>استخدم مستودع خاص بدلاً منه</button></div>`;
     if (!r.files.length && !r.extra.length) h += `<div class="sy-note warn"><b>ما لقيت ملفات في المجلد.</b></div>`;
-    if (late) h += `<div class="sy-note warn"><b>جهازك متأخر عن GitHub${r.behind > 0 ? ` بـ${r.more ? "أكثر من " : ""}${r.behind} تحديث` : ""}.</b> ${r.stale.length ? `${nFiles(r.stale.length)} على جهازك نسخ قديمة، وما حددتها للرفع. ` : ""}${r.changes.length ? "" : "ما عندك تعديلات ناقصة على GitHub. "}حدّث مجلدك من GitHub قبل ما تكمل شغلك عليه.</div>`;
-    if (!r.files.length && !r.extra.length); else if (r.changes.length || F.pending.length) h += `<div class="sy-note warn"><b>فيه ملفات على جهازك غير محفوظة على GitHub.</b> ${r.changes.length ? `${nFiles(r.changes.length)} في السورس${F.pending.length ? "، و" : "."}` : ""}${F.pending.length ? `${nFiles(F.pending.length)} في النسخة الكاملة (<bdi dir="ltr">${fmtSize(F.size)}</bdi>).` : ""} ${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
-    else if (bad.length) h += `<div class="sy-note warn"><b>كل شي محفوظ ما عدا ${nFiles(bad.length)} ما قدرت أقرأها.</b> راجعها تحت قبل ما تحذف المجلد.</div>`;
-    else if (!F.pub && !late) h += `<div class="sy-note ok"><b>كل ملفات المجلد محفوظة على GitHub ✓</b> حتى المفاتيح.${gen.length ? " الباقي ملفات تتولد تلقائياً، وقائمتها تحت." : ""}</div>`;
+    if (late) h += `<div class="sy-note warn"><b>جهازك متأخر عن GitHub${r.behind > 0 ? ` بـ${r.more ? "أكثر من " : ""}${r.behind} تحديث` : ""}.</b> ${r.stale.length ? `${nFiles(r.stale.length)} على جهازك نسخ قديمة، وما حددتها للرفع. ` : ""}${todo ? "" : "ما عندك تعديلات ناقصة على GitHub. "}حدّث مجلدك من GitHub قبل ما تكمل شغلك عليه.</div>`;
+    if (r.files.length || r.extra.length){
+      const has = !!((F.at||{ devices:{} }).devices[deviceId]), roots = new Set(F.pending.map(f => f.root)), only = r.extra.filter(x => x.kind !== "git" && roots.has(x.path));
+      const nOnly = only.reduce((s, x) => s + x.n, 0), keys = only.some(x => x.kind === "secret"), copyOk = !F.pub && !F.pending.length;
+      if (todo) h += `<div class="sy-note warn"><b>السورس: ${nFiles(todo)} على جهازك مو على GitHub.</b> ${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
+      else if (r.same.length && !late && !bad.length) h += `<div class="sy-note ok"><b>السورس محفوظ كله على GitHub ✓</b>${copyOk ? " والنسخة الكاملة محدّثة، حتى المفاتيح." : ""}${dup ? ` فيه ${nFiles(dup)} مكرر عندك وموجود على GitHub، فما حددته.` : ""}</div>`;
+      if (bad.length) h += `<div class="sy-note warn"><b>${nFiles(bad.length)} ما قدرت أقرأها.</b> راجعها تحت قبل ما تحذف المجلد.</div>`;
+      if (!F.pub && F.pending.length) h += `<div class="sy-note"><b>النسخة الكاملة: ${has ? "أقدم من جهازك" : "ما سويتها من هذا الجهاز بعد"}.</b> ${nOnly ? `فيها ${nFiles(nOnly)} خارج السورس${keys ? " (منها المفاتيح)" : ""} بدون نسخة محدّثة على GitHub. ` : has ? "" : "هي نسخة احتياطية من المجلد كله. "}حجم الرفع <bdi dir="ltr">${fmtSize(F.size)}</bdi>.</div>`;
+    }
     if (F.size > 2 * 1024 ** 3) h += `<div class="sy-note warn">الحجم <bdi dir="ltr">${fmtSize(F.size)}</bdi> كبير وبياخذ وقت. GitHub ينصح ما يتعدى المستودع 10 جيجا.</div>`;
     if (risky) h += `<div class="sy-note warn"><b>انتبه:</b> ${nFiles(risky)} بدون تحديد، لأن نسخة GitHub تعدّلت بعد نسختك أو ما نعرف أيهم الأحدث. اضغط على اسم الملف وشوف الفرق قبل ما تحدده.</div>`;
     h += `<div class="sy-sum"><div><b>${ch}</b>معدّل على جهازك</div><div><b>${nw}</b>جديد على جهازك</div><div><b>${r.stale.length}</b>نسخة قديمة على جهازك</div><div><b>${r.gone.length}</b>على GitHub فقط</div><div><b>${r.same.length}</b>متطابق</div></div>`;
-    const RISK = { both:"تعدّل في المكانين", unknown:"ما نعرف الأحدث", old:"نسخة قديمة", removed:"انحذف من GitHub", moved:"انتقل لمجلد ثاني" };
-    const row = f => `<div class="sy-file"><input type="checkbox" data-pick="${esc(f.path)}" ${S.sel.has(f.path) ? "checked" : ""} aria-label="رفع ${esc(f.path)}" ${dis}><button type="button" class="path" data-diff="${esc(f.path)}"><bdi dir="ltr">${esc(f.path)}</bdi></button>${f.risk ? `<span class="bdg risk">${RISK[f.risk]}</span>` : ""}${["old", "removed", "moved"].includes(f.risk) ? "" : `<span class="bdg ${f.status === "new" ? "new" : "chg"}">${f.status === "new" ? "جديد" : "معدّل"}</span>`}<span class="sz" dir="ltr">${fmtSize(f.size)}</span></div>`;
+    const RISK = { both:"تعدّل في المكانين", unknown:"ما نعرف الأحدث", old:"نسخة قديمة", removed:"انحذف من GitHub", moved:"نسخة قديمة من ملف في مجلد ثاني" };
+    const spot = f => f.to ? `<span class="bdg chg">يحدّث <bdi dir="ltr">${esc(f.to)}</bdi></span>` : f.dup ? `<span class="bdg">مكرر، موجود في <bdi dir="ltr">${esc(f.dup)}</bdi></span>` : "";
+    const row = f => `<div class="sy-file"><input type="checkbox" data-pick="${esc(f.path)}" ${S.sel.has(f.path) ? "checked" : ""} aria-label="رفع ${esc(f.path)}" ${dis}><button type="button" class="path" data-diff="${esc(f.path)}"><bdi dir="ltr">${esc(f.path)}</bdi></button>${f.risk ? `<span class="bdg risk">${RISK[f.risk]}</span>` : ""}${spot(f)}${["old", "removed", "moved"].includes(f.risk) || f.to || f.dup ? "" : `<span class="bdg ${f.status === "new" ? "new" : "chg"}">${f.status === "new" ? "جديد" : "معدّل"}</span>`}<span class="sz" dir="ltr">${fmtSize(f.size)}</span></div>`;
     if (r.changes.length) h += `<details class="sy-sec" data-k="ch" open><summary>ملفات للرفع (${r.changes.length})</summary><div class="sy-all"><button type="button" class="linkbtn" data-act="all">${risky ? "تحديد الآمن فقط" : "تحديد الكل"}</button> · <button type="button" class="linkbtn" data-act="none">إلغاء التحديد</button></div>${syList("ch", r.changes, row)}</details>`;
     if (r.stale.length) h += `<details class="sy-sec" data-k="old"><summary>نسخ قديمة على جهازك (${r.stale.length})</summary><p class="hint">GitHub عنده الأحدث، فما تحتاج ترفعها. لو حددت ملف منها يرجع GitHub للنسخة القديمة.</p>${syList("old", r.stale, row)}</details>`;
     if (r.gone.length){ const can = r.gone.filter(g => !g.elsewhere).length;
@@ -1984,10 +2017,10 @@ function renderSy(){
 function renderSyFoot(){
   const r = S.res, foot = $("#syFoot"); if (!r || S.busy === "compare" || (!r.differ.length && !r.gone.some(g => !g.elsewhere) && !r.full.pending.length && !r.full.drop.length)){ foot.innerHTML = upKey && !S.busy ? `<button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع من هذا الجهاز</button>` : ""; return; }
   const src = sySrc(), n = r.differ.filter(f => S.sel.has(f.path)), d = syDels().length, pub = r.full.pub, full = r.full.pending.length + (r.full.drop||[]).length;
-  const label = [full && n.length === r.changes.length && !n.some(f => f.risk) ? "رفع كل شي" : n.length ? "رفع " + nFiles(n.length) + (full ? " والنسخة الكاملة" : "") : full ? "رفع النسخة الكاملة" : "", d ? "حذف " + nFiles(d) : ""].filter(Boolean).join(" و") || "رفع";
+  const label = [full && n.length && n.length === r.changes.length && !n.some(f => f.risk) ? "رفع كل شي" : n.length ? "رفع " + nFiles(n.length) + (full ? " والنسخة الكاملة" : "") : full ? "رفع النسخة الكاملة" : "", d ? "حذف " + nFiles(d) : ""].filter(Boolean).join(" و") || "رفع";
   if (S.ask && !S.busy){
     const cnt = k => n.filter(f => k.includes(f.risk)).length, old = cnt(["old"]), back = cnt(["removed", "moved"]), both = cnt(["both", "unknown"]);
-    foot.innerHTML = `<div class="sy-note err" role="alert" style="flex:1 1 100%"><b>متأكد؟</b> هذا بيغيّر النسخة الحالية على GitHub:<ul style="margin:4px 0 0;padding-inline-start:20px">${[old ? `ترجيع ${nFiles(old)} لنسخة أقدم` : "", back ? `ترجيع ${nFiles(back)} انحذفت أو انتقلت على GitHub` : "", both ? `استبدال ${nFiles(both)} ممكن يضيع معه تعديل موجود على GitHub` : "", d ? `حذف ${nFiles(d)} من GitHub` : "", r.odd && n.length ? `رفع ${nFiles(n.length)} من مجلد ما يشبه المستودع` : ""].filter(Boolean).map(x => `<li>${x}</li>`).join("")}</ul></div>
+    foot.innerHTML = `<div class="sy-note err" role="alert" style="flex:1 1 100%"><b>متأكد؟</b> هذا بيغيّر النسخة الحالية على GitHub:<ul style="margin:4px 0 0;padding-inline-start:20px">${[old ? `ترجيع ${nFiles(old)} لنسخة أقدم` : "", back ? `ترجيع ${nFiles(back)} انحذفت أو انتقلت على GitHub` : "", both ? `استبدال ${nFiles(both)} ممكن يضيع معه تعديل موجود على GitHub` : "", ...n.filter(f => f.to).slice(0, 8).map(f => `تحديث <bdi dir="ltr">${esc(f.to)}</bdi> من نسختك <bdi dir="ltr">${esc(f.path)}</bdi>`), d ? `حذف ${nFiles(d)} من GitHub` : "", r.odd && n.length ? `رفع ${nFiles(n.length)} من مجلد ما يشبه المستودع` : ""].filter(Boolean).map(x => `<li>${x}</li>`).join("")}</ul></div>
       <button type="button" class="btn" data-act="noask">إلغاء</button><button type="button" class="btn primary" data-act="upload">إيه، كمّل</button>`;
     return;
   }
@@ -1998,7 +2031,7 @@ async function showDiff(btn, path){
   const row = btn.closest(".sy-file"), open = row.nextElementSibling;
   if (open && open.classList.contains("sy-diff")){ open.remove(); return; }
   const box = document.createElement("div"); box.className = "sy-diff"; box.innerHTML = '<div class="gap">…</div>'; row.after(box);
-  const f = S.res.files.find(x => x.path === path), g = S.res.remote.files.get(path), big = 2e6;
+  const f = S.res.files.find(x => x.path === path), g = S.res.remote.files.get(f && f.to || path), big = 2e6;
   try{
     if ((f && f.size > big) || (g && g.size > big)){ box.innerHTML = '<div class="gap">الملف كبير للعرض</div>'; return; }
     const loc = f ? await readBytes(f) : new Uint8Array(), rem = g ? await ghs(`/repos/${S.res.remote.repo}/git/blobs/${g.sha}`, { raw:true }) : new Uint8Array();
