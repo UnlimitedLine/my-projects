@@ -1263,8 +1263,11 @@ let upKey = LS.get("pd.upkey", "");
 const UPKEY_URL = "https://github.com/settings/personal-access-tokens/new?" + new URLSearchParams({ name:"my-projects-upload", description:"Upload project files from the My Projects dashboard", expires_in:"366", contents:"write", workflows:"write" });
 const MAX_FILE = 100 * 1024 * 1024;
 const SECRET = n => (/^\.env(\..+)?$/i.test(n) && !/\.(example|sample|template|dist)$/i.test(n)) || /\.(pem|key|p8|p12|pfx|jks|keystore|ppk)$/i.test(n) || /^(key\.properties|id_(rsa|dsa|ecdsa|ed25519)|(service-?account|credentials?|client_secret).*\.json|\.npmrc|\.netrc|\.git-credentials)$/i.test(n);
-const REGEN = new Set(["node_modules",".gradle",".dart_tool","__pycache__",".venv","venv",".next",".nuxt",".turbo",".parcel-cache",".pytest_cache",".mypy_cache","Pods",".vs",".cxx"]);
+// Things tools create again by themselves. Only these are left out; being in .gitignore doesn't count, since keys and databases are listed there too.
+const GENDIR = new Set(["node_modules","bower_components",".gradle",".kotlin",".cxx",".externalNativeBuild",".dart_tool",".pub-cache","ephemeral","__pycache__",".venv","venv",".tox",".pytest_cache",".mypy_cache",".ruff_cache",".next",".nuxt",".output",".svelte-kit",".turbo",".parcel-cache",".angular",".expo",".cache","Pods","DerivedData",".vs","coverage",".nyc_output"]);
 const BUILDDIR = new Set(["build","dist","out","bin","obj","target"]);
+const GENFILE = /(\.(log|tmp|temp|pyc|pyo|class|o|obj|pdb|ilk|tsbuildinfo|swp)|(^|\/)(desktop\.ini|thumbs\.db|\.ds_store|\.flutter-plugins(-dependencies)?))$/i;
+const DATAFILE = /\.(db|db3|sqlite|sqlite3|mdb|accdb|realm)$/i;
 // Chrome never shows these to a web page, so they can't be compared, and must not be taken for deleted
 const UNSEEN = /\.(lnk|url|scf)$/i;
 const enc = new TextEncoder();
@@ -1413,43 +1416,71 @@ async function readTree(repo, sha, subs){
   for (const x of t.tree){ if (x.type === "blob") m.set(x.path, { sha:x.sha, size:x.size, mode:x.mode }); else if (x.type === "commit" && subs) subs.add(x.path); }
   return m;
 }
-async function walkFolder(root, remote, include, allowSecrets){
-  const files = [], skipped = [], inc = new Set(include), rdirs = new Set();
+// all: every file of the folder except generated ones (the full backup). files: the part compared with the source branch.
+// skipped: what is left out, as whole folders where possible. src.include holds generated folders the user ticked.
+async function walkFolder(root, remote, include){
+  const all = [], files = [], skipped = [], extra = new Map(), inc = new Set(include), rdirs = new Set();
   for (const p of remote.files.keys()){ let i = p.length; while ((i = p.lastIndexOf("/", i - 1)) > 0) rdirs.add(p.slice(0, i)); }
   const skip = (path, kind, dir, size) => skipped.push({ path, kind, dir:!!dir, size });
-  async function walk(dir, prefix, rules, parentIg, forced){
-    const list = [];
-    try{ for await (const h of dir.values()) list.push(h); }
-    catch{ skip(prefix.slice(0, -1) || ".", "unreadable", true); return; }
-    const gi = list.find(h => h.kind === "file" && h.name === ".gitignore");
-    if (gi) try{ rules = rules.concat(parseIgnore(await (await gi.getFile()).text(), prefix)); }catch{}
-    list.sort((a, b) => a.name < b.name ? -1 : 1);
-    for (const h of list){
-      const path = prefix + h.name;
-      if (h.name === ".git"){ skip(path, "git", h.kind === "directory"); continue; }
-      if (h.kind === "directory"){
-        if (remote.subs.has(path)){ skip(path, "submodule", true); continue; }
-        const inn = forced || inc.has(path), tracked = rdirs.has(path);
-        const why = inn ? "" : REGEN.has(h.name) ? "regen" : parentIg || ignoredBy(rules, path, true) ? "ignored" : BUILDDIR.has(h.name) ? "build" : "";
-        // a folder GitHub already has files from is always opened, so those files stay compared
-        if (why && !tracked){ skip(path, why, true); continue; }
-        await walk(h, path + "/", rules, !!why && why !== "build", inn);
-        continue;
-      }
-      let f; try{ f = await h.getFile(); }catch{ skip(path, "unreadable"); continue; }
-      const tracked = remote.files.has(path);
-      if (!tracked && /^(desktop\.ini|thumbs\.db|\.ds_store)$/i.test(h.name)){ skip(path, "regen", false, f.size); continue; }
-      if (f.size > MAX_FILE){ skip(path, "big", false, f.size); continue; }
-      if (!tracked){
-        if (SECRET(h.name)){ if (!(allowSecrets && inc.has(path))){ skip(path, "secret", false, f.size); continue; } }
-        else if (!forced && !inc.has(path) && (parentIg || ignoredBy(rules, path, false))){ skip(path, "ignored", false, f.size); continue; }
-      }
-      files.push({ path, handle:h, size:f.size, mtime:f.lastModified });
-      if (files.length % 200 === 0) syProg(`قراءة المجلد: ${files.length} ملف…`);
+  const note = (top, kind, dir, size) => { const e = extra.get(top) || { path:top, kind, dir, n:0, size:0 }; e.n++; e.size += size; extra.set(top, e); };
+  async function list(dir, prefix){
+    const l = [];
+    try{ for await (const h of dir.values()) l.push(h); }catch{ skip(prefix.slice(0, -1) || ".", "unreadable", true); return null; }
+    return l.sort((a, b) => a.name < b.name ? -1 : 1);
+  }
+  async function stat(h, path){ try{ return await h.getFile(); }catch{ skip(path, "unreadable"); return null; } }
+  const add = (path, h, f, root) => { const o = { path, handle:h, size:f.size, mtime:f.lastModified, root }; all.push(o); if (all.length % 200 === 0) syProg(`قراءة المجلد: ${all.length} ملف…`); return o; };
+  // a folder kept whole in the full backup only (.git, a nested repo, a ticked generated folder)
+  async function whole(dir, prefix, top, kind){
+    const l = await list(dir, prefix); if (!l) return;
+    if (!l.length) add(prefix, null, { size:0, lastModified:0 }, top);
+    for (const h of l){
+      if (h.kind === "directory"){ await whole(h, prefix + h.name + "/", top, kind); continue; }
+      const f = await stat(h, prefix + h.name); if (f){ add(prefix + h.name, h, f, top); note(top, kind, true, f.size); }
     }
   }
-  await walk(root, "", [], false, false);
-  return { files, skipped };
+  // build output can still hold the only copy of a key or a database
+  async function rescue(dir, prefix){
+    for (const h of (await list(dir, prefix)) || []){
+      const path = prefix + h.name;
+      if (h.kind === "directory"){ if (!GENDIR.has(h.name)) await rescue(h, path + "/"); }
+      else if (SECRET(h.name) || DATAFILE.test(h.name)){ const f = await stat(h, path); if (f){ add(path, h, f, path); note(path, SECRET(h.name) ? "secret" : "ignored", false, f.size); } }
+    }
+  }
+  async function walk(dir, prefix, rules, parentIg){
+    const l = await list(dir, prefix); if (!l) return;
+    const gi = l.find(h => h.kind === "file" && h.name === ".gitignore");
+    if (gi) try{ rules = rules.concat(parseIgnore(await (await gi.getFile()).text(), prefix)); }catch{}
+    if (!l.length && prefix) add(prefix, null, { size:0, lastModified:0 }, "");
+    for (const h of l){
+      const path = prefix + h.name;
+      if (h.kind === "directory"){
+        if (h.name === ".git"){ await whole(h, path + "/", path, "git"); continue; }
+        if (remote.subs.has(path)){ await whole(h, path + "/", path, "submodule"); continue; }
+        const gen = GENDIR.has(h.name) || BUILDDIR.has(h.name);
+        // a folder GitHub already has files from is always opened, so those files stay compared
+        if (gen && !rdirs.has(path)){
+          if (inc.has(path)) await whole(h, path + "/", path, "gen");
+          else{ skip(path, "gen", true); if (BUILDDIR.has(h.name)) await rescue(h, path + "/"); }
+          continue;
+        }
+        await walk(h, path + "/", rules, parentIg || ignoredBy(rules, path, true));
+        continue;
+      }
+      const f = await stat(h, path); if (!f) continue;
+      if (remote.files.has(path)){
+        const o = add(path, h, f, ""); if (f.size <= MAX_FILE) files.push(o); else note(path, "big", false, f.size);
+        continue;
+      }
+      const secret = SECRET(h.name);
+      if (!secret && GENFILE.test(path) && !inc.has(path)){ skip(path, "gen", false, f.size); continue; }
+      const kind = secret || h.name === ".git" ? "secret" : f.size > MAX_FILE ? "big" : parentIg || ignoredBy(rules, path, false) || inc.has(path) ? "ignored" : "";
+      const o = add(path, h, f, kind ? path : "");
+      if (kind) note(path, kind, false, f.size); else files.push(o);
+    }
+  }
+  await walk(root, "", [], false);
+  return { all, files, skipped, extra:[...extra.values()] };
 }
 async function pool(items, n, fn){ let i = 0; await Promise.all(Array.from({ length:n }, async () => { while (i < items.length){ const k = i++; await fn(items[k], k); } })); }
 const readBytes = async f => new Uint8Array(await (await f.handle.getFile()).arrayBuffer());
@@ -1458,7 +1489,7 @@ async function compareFolder(src, dir, base){
   syProg("قراءة نسخة GitHub…", 0);
   const remote = src.repo ? await readRemote(src.repo) : { missing:true, files:new Map(), subs:new Set() };
   syProg("قراءة المجلد…", 5);
-  const { files, skipped } = await walkFolder(dir, remote, src.include||[], remote.missing || remote.private);
+  const { all, files, skipped, extra } = await walkFolder(dir, remote, src.include||[]);
   let done = 0, lfRepo = false;
   await pool(files, 6, async f => {
     try{
@@ -1468,7 +1499,7 @@ async function compareFolder(src, dir, base){
       f.status = !r ? "new" : r.sha === f.sha ? "same" : f.lfSha && r.sha === f.lfSha ? "same" : "changed";
       if (r && f.lfSha && r.sha === f.lfSha) lfRepo = true;
     }catch{ f.status = "unreadable"; }
-    if (++done % 25 === 0 || done === files.length) syProg(`مقارنة الملفات: ${done} من ${files.length}`, 10 + 90 * done / files.length);
+    if (++done % 25 === 0 || done === files.length) syProg(`مقارنة الملفات: ${done} من ${files.length}`, 10 + 60 * done / files.length);
   });
   files.filter(f => f.status === "unreadable").forEach(f => skipped.push({ path:f.path, kind:"unreadable", size:f.size }));
   const map = base.map || {};
@@ -1479,7 +1510,7 @@ async function compareFolder(src, dir, base){
     if (b){ if (rs !== b) f.risk = f.sha === b || f.lfSha === b ? "github" : "both"; }
     else if (remote.date && new Date(remote.date) > f.mtime) f.risk = "date";
   }
-  const seen = new Set(files.map(f => f.path)), un = skipped.filter(s => s.kind === "unreadable" || s.kind === "big");
+  const seen = new Set(files.map(f => f.path)), un = skipped.filter(s => s.kind === "unreadable").concat(extra.filter(x => x.kind === "big"));
   const gone = [], hidden = [];
   for (const [path, r] of remote.files){
     if (seen.has(path) || un.some(s => s.path === path || s.path === "." || (s.dir && path.startsWith(s.path + "/")))) continue;
@@ -1487,15 +1518,16 @@ async function compareFolder(src, dir, base){
     else gone.push({ path, size:r.size, sha:r.sha, elsewhere:!!base.commit && !map[path] });
   }
   const same = files.filter(f => f.status === "same");
+  const full = await compareFull(src, remote, all);
   const overlap = files.filter(f => f.status === "same" || f.status === "changed").length;
-  return { remote, files, skipped, same, gone, hidden,
+  return { remote, files, skipped, extra, full, same, gone, hidden,
     changes:files.filter(f => f.status === "new" || f.status === "changed").sort((a, b) => (a.status === b.status ? 0 : a.status === "changed" ? -1 : 1) || (a.path < b.path ? -1 : 1)),
     movedOn:!!base.commit && !!remote.commit && base.commit !== remote.commit,
     odd:remote.files.size >= 5 && overlap < remote.files.size * 0.2 };
 }
 
 /* Upload: one commit on the default branch, made from the exact version that was compared */
-async function uploadChanges(p, src, res, picks, dels){
+async function prepareRepo(p, src, res){
   let remote = res.remote;
   if (remote.missing){
     syProg("إنشاء المستودع الخاص…", 0);
@@ -1517,6 +1549,9 @@ async function uploadChanges(p, src, res, picks, dels){
     const now = await ghs(`/repos/${remote.repo}/git/ref/heads/${apiPath(remote.branch)}`);
     if (now.object.sha !== remote.commit){ const e = new Error("المستودع تغيّر بعد المقارنة، فما رفعت شيء. قارنت لك من جديد، راجع الاختلافات."); e.stale = true; throw e; }
   }
+  return remote;
+}
+async function uploadChanges(remote, picks, dels){
   const api = `/repos/${remote.repo}/git`, failed = [], want = new Map();
   const total = picks.reduce((s, f) => s + f.size + 2000, 1); let sent = 0;
   const step = f => { sent += f.size + 2000; syProg(`رفع الملفات: ${Math.min(want.size + failed.length, picks.length)} من ${picks.length}`, 90 * sent / total); };
@@ -1570,6 +1605,128 @@ async function uploadChanges(p, src, res, picks, dels){
   return { commit, count:want.size, dels:dels.length, failed, files:got };
 }
 
+/* Full backup: an exact copy of the folder (all but generated files), on its own branch so keys never mix with the source code.
+   Small files are packed together and big ones are cut into slices, so size is no limit. devices/<id>.json lists one computer's files:
+   { p:path, s:size, m:mtime, c:crc32, h:hash, b:[blob shas], o:offset in the pack }. A path ending in "/" is an empty folder. */
+const FULL = "full-backup", SLICE = 16 * 1024 * 1024, PACKED = 8 * 1024 * 1024;
+const FULL_README = "# نسخة كاملة من مجلد المشروع\n\nهذا الفرع ترفعه صفحة «مشاريعي»، وفيه مفاتيح وأسرار، فلا تخلي المستودع عام.\nالملفات مقسمة هنا، ولاسترجاعها افتح الصفحة ← «مقارنة ورفع» ← «تنزيل النسخة الكاملة».\n";
+let deviceId = LS.get("pd.device", ""); if (!deviceId){ deviceId = uid(); LS.set("pd.device", deviceId); }
+const CRC_T = Uint32Array.from({ length:256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+function crc32(bytes, crc = 0){ let c = ~crc; for (let i = 0; i < bytes.length; i++) c = CRC_T[(c ^ bytes[i]) & 255] ^ (c >>> 8); return ~c >>> 0; }
+const sliceBytes = async (file, i) => new Uint8Array(await file.slice(i, i + SLICE).arrayBuffer());
+async function hashFile(f){
+  if (!f.handle) return "";
+  const file = await f.handle.getFile();
+  if (file.size < PACKED) return gitSha(new Uint8Array(await file.arrayBuffer()));
+  const hs = []; for (let i = 0; i < file.size; i += SLICE) hs.push(await gitSha(await sliceBytes(file, i)));
+  return hs.join();
+}
+async function readFull(repo){
+  const out = { commit:"", blobs:new Map(), devices:{} };
+  let ref; try{ ref = await ghs(`/repos/${repo}/git/ref/heads/${FULL}`); }catch(e){ if (e.status === 404 || e.status === 409) return out; throw e; }
+  const c = await ghs(`/repos/${repo}/git/commits/${ref.object.sha}`);
+  out.commit = c.sha; out.blobs = await readTree(repo, c.tree.sha);
+  for (const [path, b] of out.blobs){ const m = path.match(/^devices\/(.+)\.json$/); if (m) out.devices[m[1]] = JSON.parse(new TextDecoder().decode(await ghs(`/repos/${repo}/git/blobs/${b.sha}`, { raw:true }))); }
+  return out;
+}
+async function compareFull(src, remote, all){
+  if (!remote.missing && !remote.private) return { pub:true, pending:[] };
+  const at = remote.missing ? { commit:"", blobs:new Map(), devices:{} } : await readFull(remote.repo);
+  const old = new Map(((at.devices[deviceId]||{}).files||[]).map(e => [e.p, e])), pending = [], check = [];
+  for (const f of all){ const e = old.get(f.path); if (!e || e.s !== f.size) pending.push(f); else if (f.handle && e.m !== f.mtime) check.push([f, e]); }
+  let done = 0;
+  await pool(check, 4, async ([f, e]) => { try{ if (await hashFile(f) !== e.h) pending.push(f); }catch{ pending.push(f); } if (++done % 25 === 0) syProg(`مقارنة النسخة الكاملة: ${done} من ${check.length}`, 70 + 30 * done / check.length); });
+  // what the last backup has and this folder no longer does: .git, generated and source folders follow the folder, while a key, a database or any other single file is kept
+  const have = new Set(all.map(f => f.path)), roots = new Set(all.map(f => f.root).filter(Boolean));
+  const keep = [], drop = [];
+  for (const e of old.values()) if (!have.has(e.p)) (e.r === "" || (e.r !== e.p && roots.has(e.r)) ? drop : keep).push(e);
+  return { at, all, pending, keep, drop, size:pending.reduce((s, f) => s + f.size, 0) };
+}
+async function uploadFull(repo, full, folder, project){
+  if (!(await ghs(`/repos/${repo}`)).private) throw new Error("المستودع عام، فما رفعت له المفاتيح ولا النسخة الكاملة.");
+  const api = `/repos/${repo}/git`, now = await readFull(repo);
+  if (now.commit !== full.at.commit){ const e = new Error("النسخة الكاملة تحدّثت من مكان ثاني أثناء شغلك. قارنت لك من جديد، اضغط رفع مرة ثانية."); e.stale = true; throw e; }
+  const entries = new Map(((full.at.devices[deviceId]||{}).files||[]).map(e => [e.p, e])), failed = [];
+  full.drop.forEach(e => entries.delete(e.p));
+  const known = new Set([...now.blobs.values()].map(b => b.sha)), total = Math.max(full.size, 1); let sent = 0, since = 0, parent = now.commit, count = 0;
+  const post = async bytes => {
+    const want = await gitSha(bytes);
+    if (!known.has(want)){ const b = await ghs(`${api}/blobs`, { method:"POST", body:{ content:toB64(bytes), encoding:"base64" } }); if (b.sha !== want) throw new Error("النسخة اللي وصلت GitHub مختلفة، جرّب مرة ثانية."); known.add(want); }
+    sent += bytes.length; since += bytes.length; syProg(`رفع النسخة الكاملة: ${fmtSize(sent)} من ${fmtSize(full.size)}`, 95 * Math.min(1, sent / total));
+    return want;
+  };
+  const commit = async () => {
+    const devices = Object.assign({}, now.devices, { [deviceId]:{ at:new Date().toISOString(), folder, files:[...entries.values()] } });
+    const tree = new Map([["README.md", await post(enc.encode(FULL_README))]]);
+    for (const [id, d] of Object.entries(devices)){ tree.set(`devices/${id}.json`, await post(enc.encode(JSON.stringify(d)))); d.files.forEach(e => e.b.forEach(b => tree.set("data/" + b.slice(0, 2) + "/" + b, b))); }
+    const t = await ghs(`${api}/trees`, { method:"POST", body:{ tree:[...tree].map(([path, sha]) => ({ path, mode:"100644", type:"blob", sha })) } });
+    const c = await ghs(`${api}/commits`, { method:"POST", body:{ message:"نسخة كاملة: " + project, tree:t.sha, parents:parent ? [parent] : [] } });
+    if (parent) await ghs(`${api}/refs/heads/${FULL}`, { method:"PATCH", body:{ sha:c.sha, force:false } });
+    else await ghs(`${api}/refs`, { method:"POST", body:{ ref:"refs/heads/" + FULL, sha:c.sha } });
+    parent = c.sha; since = 0;
+  };
+  let pack = [], packN = 0;
+  const flush = async () => {
+    if (!pack.length) return;
+    const buf = new Uint8Array(packN); let o = 0;
+    for (const x of pack){ x.e.o = o; buf.set(x.bytes, o); o += x.bytes.length; }
+    const b = await post(buf); for (const x of pack){ x.e.b = [b]; entries.set(x.e.p, x.e); count++; }
+    pack = []; packN = 0;
+  };
+  for (const f of full.pending.slice().sort((a, b) => a.path < b.path ? -1 : 1)){
+    const e = { p:f.path, s:0, m:f.mtime, c:0, h:"", b:[], r:f.root };
+    if (!f.handle){ entries.set(e.p, e); continue; }
+    let file; try{ file = await f.handle.getFile(); if (file.size < PACKED){ const bytes = new Uint8Array(await file.arrayBuffer()); Object.assign(e, { s:bytes.length, m:file.lastModified, c:crc32(bytes), h:await gitSha(bytes) }); if (bytes.length){ pack.push({ e, bytes }); packN += bytes.length; } else{ entries.set(e.p, e); count++; } } }
+    catch{ failed.push({ path:f.path, why:"ما قدرت أقرأه من الجهاز" }); continue; }
+    if (file.size >= PACKED){
+      try{ for (let i = 0; i < file.size; i += SLICE){ let bytes; try{ bytes = await sliceBytes(file, i); }catch{ const x = new Error("تغيّر أو انقفل أثناء الرفع"); x.file = true; throw x; } e.c = crc32(bytes, e.c); e.b.push(await post(bytes)); } }
+      catch(x){ if (!x.file) throw x; failed.push({ path:f.path, why:x.message }); continue; }
+      Object.assign(e, { s:file.size, m:file.lastModified, h:e.b.join() }); entries.set(e.p, e); count++;
+    }
+    if (packN >= SLICE) await flush();
+    if (since > 400 * 1024 * 1024){ await flush(); await commit(); } // a long upload keeps what it finished
+  }
+  await flush(); syProg("تثبيت النسخة الكاملة…", 97); await commit();
+  return { count, failed };
+}
+/* Restore: one ZIP with the original folder, checked against the CRCs taken at upload. Zip64, so size and file count are no limit. */
+async function downloadFull(repo){
+  const at = await readFull(repo), list = Object.entries(at.devices).sort((a, b) => a[1].at < b[1].at ? 1 : -1);
+  if (!list.length) throw new Error("ما فيه نسخة كاملة لهذا المشروع على GitHub بعد.");
+  const d = at.devices[deviceId] || list[0][1];
+  let out; try{ out = await (await window.showSaveFilePicker({ suggestedName:(latin(d.folder) || repo.split("/")[1]) + ".zip", types:[{ accept:{ "application/zip":[".zip"] } }] })).createWritable(); }catch(e){ if (e.name === "AbortError") return false; throw e; }
+  try{
+    let pos = 0, done = 0, packSha = "", packBytes = null; const central = [], total = d.files.reduce((s, e) => s + e.s, 1);
+    const put = async b => { await out.write(b); pos += b.length; };
+    const rec = (n, fn) => { const b = new Uint8Array(n), v = new DataView(b.buffer); fn(v); return b; };
+    const get = sha => ghs(`/repos/${repo}/git/blobs/${sha}`, { raw:true });
+    // same pack one after the other, so each pack is fetched once
+    for (const e of d.files.slice().sort((a, b) => (a.b.join() + String(a.o||0).padStart(12, "0")) < (b.b.join() + String(b.o||0).padStart(12, "0")) ? -1 : 1)){
+      const name = enc.encode(e.p), t = new Date(e.m || Date.parse(d.at)), at0 = pos;
+      const time = t.getHours() << 11 | t.getMinutes() << 5 | t.getSeconds() >> 1, date = Math.max(t.getFullYear() - 1980, 0) << 9 | (t.getMonth() + 1) << 5 | t.getDate();
+      await put(rec(30, v => { v.setUint32(0, 0x04034b50, true); v.setUint16(4, 45, true); v.setUint16(6, 0x800, true); v.setUint16(10, time, true); v.setUint16(12, date, true); v.setUint32(14, e.c, true); v.setUint32(18, 0xffffffff, true); v.setUint32(22, 0xffffffff, true); v.setUint16(26, name.length, true); v.setUint16(28, 20, true); }));
+      await put(name); await put(rec(20, v => { v.setUint16(0, 1, true); v.setUint16(2, 16, true); v.setBigUint64(4, BigInt(e.s), true); v.setBigUint64(12, BigInt(e.s), true); }));
+      let c = 0, n = 0;
+      for (const sha of e.b){
+        let b; if (e.o !== undefined){ if (packSha !== sha){ packBytes = await get(sha); packSha = sha; } b = packBytes.subarray(e.o, e.o + e.s); } else b = await get(sha);
+        c = crc32(b, c); n += b.length; await put(b); done += b.length; syProg(`تنزيل النسخة الكاملة: ${fmtSize(done)} من ${fmtSize(total)}`, 100 * done / total);
+      }
+      if (c !== e.c || n !== e.s) throw new Error("ملف وصل ناقص: " + e.p);
+      central.push([name, e, time, date, at0]);
+    }
+    const start = pos;
+    for (const [name, e, time, date, at0] of central){
+      await put(rec(46, v => { v.setUint32(0, 0x02014b50, true); v.setUint16(4, 45, true); v.setUint16(6, 45, true); v.setUint16(8, 0x800, true); v.setUint16(12, time, true); v.setUint16(14, date, true); v.setUint32(16, e.c, true); v.setUint32(20, 0xffffffff, true); v.setUint32(24, 0xffffffff, true); v.setUint16(28, name.length, true); v.setUint16(30, 28, true); v.setUint32(38, e.p.endsWith("/") ? 16 : 0, true); v.setUint32(42, 0xffffffff, true); }));
+      await put(name); await put(rec(28, v => { v.setUint16(0, 1, true); v.setUint16(2, 24, true); v.setBigUint64(4, BigInt(e.s), true); v.setBigUint64(12, BigInt(e.s), true); v.setBigUint64(20, BigInt(at0), true); }));
+    }
+    const size = BigInt(pos - start), n = BigInt(central.length), end = pos;
+    await put(rec(56, v => { v.setUint32(0, 0x06064b50, true); v.setBigUint64(4, 44n, true); v.setUint16(12, 45, true); v.setUint16(14, 45, true); v.setBigUint64(24, n, true); v.setBigUint64(32, n, true); v.setBigUint64(40, size, true); v.setBigUint64(48, BigInt(start), true); }));
+    await put(rec(20, v => { v.setUint32(0, 0x07064b50, true); v.setBigUint64(8, BigInt(end), true); v.setUint32(16, 1, true); }));
+    await put(rec(22, v => { v.setUint32(0, 0x06054b50, true); v.setUint16(8, 0xffff, true); v.setUint16(10, 0xffff, true); v.setUint32(12, 0xffffffff, true); v.setUint32(16, 0xffffffff, true); }));
+    await out.close(); return { files:central.length, folder:d.folder, at:d.at };
+  }catch(e){ try{ await out.abort(); }catch{} throw e; }
+}
+
 /* Line diff for the viewer */
 function lineDiff(a, b){
   a = a.split(/\r?\n/); b = b.split(/\r?\n/);
@@ -1608,17 +1765,10 @@ function diffHtml(rows){
 let S = null;
 const syP = () => state.projects.find(p => p.id === S.pid);
 const sySrc = () => { const p = syP(); return p && p.sources.find(s => s.id === S.sid); };
-const SKIPS = {
-  secret:["🔑", "أسرار ومفاتيح", "ما تنرفع إلا إذا حددتها. لو حذفت المجلد وهي غير مرفوعة بتضيع."],
-  big:["📦", "أكبر من 100 ميجا", "GitHub ما يقبلها. انسخها في مكان ثاني."],
-  unreadable:["⚠️", "ما قدرت أقرأها", "يمكن مفتوحة في برنامج ثاني. اقفله وقارن مرة ثانية."],
-  ignored:["🙈", "مستثناة في ملف ‎.gitignore", "المشروع نفسه يستثنيها من الرفع. حدّدها إذا تبغاها محفوظة."],
-  build:["🏗️", "مجلدات ناتج البناء", "عادةً يعيد البرنامج إنشاءها. حدّدها إذا فيها ملفات تهمك."],
-  submodule:["🔗", "مستودعات داخلية", "مربوطة بمستودع ثاني، فارفعها من مستودعها."],
-  git:["🕘", "سجل git المحلي", "الملفات الحالية تنرفع، لكن الفروع والتعديلات المحفوظة (stash) اللي على جهازك فقط ما تنرفع من هنا."],
-  regen:["♻️", "مكتبات وملفات مؤقتة", "تتنزّل أو تنشأ من جديد تلقائياً."],
+const KEPT = {
+  secret:["🔑", "أسرار ومفاتيح"], ignored:["🗄️", "ملفات يستثنيها المشروع من السورس، مثل قواعد البيانات والإعدادات"], big:["📦", "أكبر من 100 ميجا"],
+  git:["🕘", "سجل git المحلي بفروعه وتعديلاته المحفوظة"], submodule:["🔗", "مستودعات داخلية"], gen:["♻️", "ملفات متولدة اخترت حفظها"],
 };
-const IMPORTANT = ["secret","big","unreadable","ignored","build","submodule","git"];
 function syProg(text, pct){
   if (!S) return; S.prog = { text, pct:pct == null ? (S.prog||{}).pct || 0 : pct };
   const el = $("#syProgT"); if (el){ el.textContent = text; $("#syProgB").style.width = S.prog.pct + "%"; }
@@ -1637,7 +1787,7 @@ async function pickSource(sid){
   S.dir = rec.handle || null; S.base = { commit:rec.commit, map:rec.map }; renderSy();
   if (S.dir && sySrc().repo) try{ if (await S.dir.queryPermission({ mode:"read" }) === "granted" && S === me) runCompare(); }catch{}
 }
-function syReset(){ S.res = null; S.done = null; S.err = ""; S.needKey = false; }
+function syReset(){ S.res = null; S.done = null; S.zip = null; S.err = ""; S.needKey = false; }
 async function chooseFolder(){
   let h; try{ h = await window.showDirectoryPicker({ id:"pd" + S.sid.slice(0, 20), mode:"read" }); }
   catch(e){ if (e.name !== "AbortError"){ S.err = "ما قدرت أفتح المجلد: " + e.message; renderSy(); } return; }
@@ -1673,23 +1823,28 @@ async function runUpload(){
     if (Object.keys(cache.repos).some(r => r.toLowerCase() === (OWNER + "/" + n).toLowerCase())){ S.err = `عندك مستودع باسم «${n}». اختره من القائمة، أو غيّر الاسم.`; return renderSy(); }
   }
   S.busy = "upload"; S.err = ""; S.needKey = false; S.done = null; S.prog = null; renderSy();
-  let again = false;
+  let again = false; const startAt = new Date().toISOString();
   try{
-    const r = await uploadChanges(p, src, res, picks, dels), at = new Date().toISOString();
-    src.last = { at, commit:r.commit, files:r.count, folder:S.dir.name }; delete src.newName;
-    p.sources = p.sources.map(s => s.id === src.id ? src : s);
-    cache.repos[src.repo] = Object.assign({ url:"https://github.com/" + src.repo, private:res.remote.private }, cache.repos[src.repo], { pushed_at:at });
-    LS.set("pd.cache2", cache); attachRepo(p, src.repo); save();
-    const map = Object.assign({}, S.base.map); picks.forEach(f => { const g = r.files.get(f.path); if (g) map[f.path] = g.sha; });
-    // files only on GitHub count as known from now on, except ones another place added
-    res.gone.forEach(g => { if (!g.elsewhere) map[g.path] = g.sha; }); dels.forEach(d => delete map[d]);
-    S.base = { commit:r.commit, map }; await idb.set(src.id, { handle:S.dir, commit:r.commit, map });
+    const remote = await prepareRepo(p, src, res), at = new Date().toISOString();
+    const r = picks.length || dels.length ? await uploadChanges(remote, picks, dels) : { commit:"", count:0, dels:0, failed:[], files:remote.files };
+    const record = async () => {
+      src.last = { at, commit:r.commit || remote.commit, files:r.count, folder:S.dir.name }; delete src.newName;
+      cache.repos[src.repo] = Object.assign({ url:"https://github.com/" + src.repo, private:remote.private }, cache.repos[src.repo], { pushed_at:at });
+      LS.set("pd.cache2", cache); attachRepo(p, src.repo); save();
+      const map = Object.assign({}, S.base.map); picks.forEach(f => { const g = r.files.get(f.path); if (g) map[f.path] = g.sha; });
+      // files only on GitHub count as known from now on, except ones another place added
+      res.gone.forEach(g => { if (!g.elsewhere) map[g.path] = g.sha; }); dels.forEach(d => delete map[d]);
+      S.base = { commit:r.commit || remote.commit, map }; await idb.set(src.id, { handle:S.dir, commit:S.base.commit, map });
+    };
+    if (r.commit) await record(); // the source part is in place even if the full backup fails after it
+    if (!res.full.pub && (res.full.pending.length || res.full.drop.length)){ const f = await uploadFull(src.repo, res.full, S.dir.name, p.name); r.full = f.count; r.failed = r.failed.concat(f.failed); }
+    await record();
     S.busy = ""; render(); await runCompare(r); return;
   }catch(e){
     S.busy = "";
     if (e.needKey){ S.needKey = true; S.keyWhy = e.message; }
     else S.err = e.message;
-    again = !!e.stale || (res.remote.missing && !!src.repo);
+    again = !!e.stale || (res.remote.missing && !!src.repo) || (sySrc().last||{}).at > startAt;
   }
   render();
   if (again){ const err = S.err, nk = S.needKey, why = S.keyWhy; await runCompare(); if (S){ S.err = S.err || err; S.needKey = nk; S.keyWhy = why; } }
@@ -1705,7 +1860,7 @@ function renderSy(){
   $("#syTitle").textContent = "مقارنة ورفع: " + p.name;
   const l = src.repo ? lastUpload({ repos:[], sources:[src] }) : null;
   $("#syLast").textContent = l ? `آخر رفع للملفات ${rel(l.at)} (${dtfmt.format(new Date(l.at))})` : "ما انرفعت ملفاته بعد";
-  $("#syClose").disabled = S.busy === "upload";
+  $("#syClose").disabled = S.busy === "upload" || S.busy === "zip";
   const supported = "showDirectoryPicker" in window;
   const all = [...new Set(Object.keys(cache.repos).filter(x => x.split("/")[0].toLowerCase() === OWNER.toLowerCase()).concat(src.repo ? [src.repo] : []))].sort((a, b) => a.localeCompare(b));
   const isPub = src.repo && cache.repos[src.repo] && !cache.repos[src.repo].private;
@@ -1713,7 +1868,7 @@ function renderSy(){
   if (p.sources.length > 1 || src.repo) h += `<div class="sy-tabs">${p.sources.map(s => `<button type="button" class="btn sm" data-src="${esc(s.id)}" aria-pressed="${s.id === src.id}" ${dis}><bdi dir="ltr">${esc(s.repo ? s.repo.split("/")[1] : s.newName || "مستودع جديد")}</bdi></button>`).join("")}<button type="button" class="btn ghost sm" data-act="addsrc" ${dis}>＋ مستودع ثاني للمشروع</button></div>`;
   h += `<div class="sy-link">
     <div class="sy-row"><span class="k">مستودع السورس</span><span class="v"><select id="syRepo" aria-label="مستودع السورس" ${dis}><option value="">＋ إنشاء مستودع خاص جديد</option>${all.map(x => `<option value="${esc(x)}" ${x === src.repo ? "selected" : ""}>${esc(x.split("/")[1])}${cache.repos[x] && !cache.repos[x].private ? " (عام)" : " 🔒"}</option>`).join("")}</select>
-      ${src.repo ? `<a href="${esc(repoUrl(src.repo))}" target="_blank" rel="noopener">فتح</a>${l ? `<a href="${esc(repoUrl(src.repo) + "/archive/HEAD.zip")}" target="_blank" rel="noopener">تنزيل نسخة ZIP</a>` : ""}` : `<input id="syName" dir="ltr" value="${esc(src.newName||"")}" placeholder="ProjectName-Source" aria-label="اسم المستودع الجديد" ${dis}>`}
+      ${src.repo ? `<a href="${esc(repoUrl(src.repo))}" target="_blank" rel="noopener">فتح</a>${l && !isPub && supported ? `<button type="button" class="linkbtn" data-act="dl" ${dis}>تنزيل النسخة الكاملة</button>` : ""}` : `<input id="syName" dir="ltr" value="${esc(src.newName||"")}" placeholder="ProjectName-Source" aria-label="اسم المستودع الجديد" ${dis}>`}
       ${p.sources.length > 1 ? `<button type="button" class="linkbtn" data-act="rmsrc" ${dis}>إزالة الربط</button>` : ""}</span></div>
     <div class="sy-row"><span class="k">مجلد الجهاز</span><span class="v">${S.dir ? `<b><bdi>📁 ${esc(S.dir.name)}</bdi></b>` : `<span class="hint">اختر المجلد اللي فيه ملفات المشروع${src.repo ? " (نفس المجلد اللي يقابل المستودع)" : ""}</span>`}</span>
       ${supported ? `<button type="button" class="btn sm" data-act="folder" ${dis}>${S.dir ? "تغيير" : "اختيار المجلد"}</button>${S.dir ? `<button type="button" class="btn sm" data-act="compare" ${dis}>قارن</button>` : ""}` : ""}</div></div>`;
@@ -1728,15 +1883,18 @@ function renderSy(){
       <div class="hint" style="margin-top:6px">يُحفظ في هذا المتصفح فقط، وما يدخل مع المفتاح المقفول بكلمة المرور.${S.keyWhy ? ` رد GitHub: <bdi dir="ltr">${esc(S.keyWhy)}</bdi>` : ""}</div></form>`;
   if (busy) h += `<div class="sy-note" role="status"><span class="spin"></span> <span id="syProgT">${esc((S.prog||{}).text || "لحظة…")}</span><div class="sy-bar"><i id="syProgB" style="width:${(S.prog||{}).pct || 0}%"></i></div></div>`;
   if (S.done && !busy){ const d = S.done;
-    h += `<div class="sy-note ok"><b>تم الرفع ✓</b> ${d.count ? nFiles(d.count) + (d.dels ? "، " : ".") : ""}${d.dels ? "انحذف من GitHub " + nFiles(d.dels) + "." : ""} <a href="${esc(repoUrl(src.repo) + "/commit/" + d.commit)}" target="_blank" rel="noopener">شوف الرفعة</a></div>`;
+    h += `<div class="sy-note ok"><b>تم الرفع ✓</b> ${[d.count ? "السورس: " + nFiles(d.count) : "", d.full ? "النسخة الكاملة: " + nFiles(d.full) : "", d.dels ? "انحذف من GitHub: " + nFiles(d.dels) : ""].filter(Boolean).join(" · ")} ${d.commit ? `<a href="${esc(repoUrl(src.repo) + "/commit/" + d.commit)}" target="_blank" rel="noopener">شوف الرفعة</a>` : ""}</div>`;
     if (d.failed.length) h += `<div class="sy-note err"><b>${nFiles(d.failed.length)} ما انرفعت:</b>${d.failed.slice(0, 50).map(x => `<div><bdi dir="ltr">${esc(x.path)}</bdi> (${esc(x.why)})</div>`).join("")}</div>`; }
+  if (S.zip && !busy) h += `<div class="sy-note ok"><b>انحفظت النسخة الكاملة ✓</b> ${nFiles(S.zip.files)} من مجلد «${esc(S.zip.folder)}» كما كان ${esc(dtfmt.format(new Date(S.zip.at)))}. فك الضغط ويرجع لك المجلد.</div>`;
   if (r && S.busy !== "compare"){
-    const imp = r.skipped.filter(s => IMPORTANT.includes(s.kind)), ch = r.changes.filter(f => f.status === "changed").length, nw = r.changes.length - ch, risky = r.changes.filter(f => f.risk).length;
+    const F = r.full, bad = r.skipped.filter(s => s.kind === "unreadable"), gen = r.skipped.filter(s => s.kind === "gen"), ch = r.changes.filter(f => f.status === "changed").length, nw = r.changes.length - ch, risky = r.changes.filter(f => f.risk).length;
     if (r.odd) h += `<div class="sy-note err"><b>تأكد من المجلد.</b> أغلب ملفات المستودع مو موجودة فيه، فيمكن اخترت مجلد ثاني أو مجلد أعلى أو أدخل بمستوى.</div>`;
-    if (!r.changes.length) h += imp.length || !r.files.length
-      ? `<div class="sy-note warn"><b>${r.files.length ? "كل الملفات المقارنة موجودة على GitHub." : "ما لقيت ملفات للمقارنة في المجلد."}</b> ${imp.length ? "لكن فيه أشياء تحت غير مرفوعة. راجعها قبل ما تحذف المجلد." : ""}</div>`
-      : `<div class="sy-note ok"><b>نسخة جهازك مطابقة لنسخة GitHub ✓</b> كل الملفات اللي تقدر الصفحة تشوفها مرفوعة.</div>`;
-    else h += `<div class="sy-note warn"><b>${nFiles(r.changes.length)} على جهازك غير مرفوعة${r.remote.missing ? "" : " أو مختلفة عن GitHub"}.</b> ${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
+    if (F.pub) h += `<div class="sy-note err"><b>هذا المستودع عام والكل يشوفه،</b> فما أرفع له المفاتيح ولا النسخة الكاملة، ولو حذفت المجلد بتضيع. <button type="button" class="linkbtn" data-act="priv" ${dis}>استخدم مستودع خاص بدلاً منه</button></div>`;
+    if (!r.files.length && !r.extra.length) h += `<div class="sy-note warn"><b>ما لقيت ملفات في المجلد.</b></div>`;
+    else if (r.changes.length || F.pending.length) h += `<div class="sy-note warn"><b>فيه ملفات على جهازك غير محفوظة على GitHub.</b> ${r.changes.length ? `${nFiles(r.changes.length)} في السورس${F.pending.length ? "، و" : "."}` : ""}${F.pending.length ? `${nFiles(F.pending.length)} في النسخة الكاملة (<bdi dir="ltr">${fmtSize(F.size)}</bdi>).` : ""} ${r.remote.missing ? "المستودع بينشأ خاص أول ما تضغط «رفع»." : ""}</div>`;
+    else if (bad.length) h += `<div class="sy-note warn"><b>كل شي محفوظ ما عدا ${nFiles(bad.length)} ما قدرت أقرأها.</b> راجعها تحت قبل ما تحذف المجلد.</div>`;
+    else if (!F.pub) h += `<div class="sy-note ok"><b>كل ملفات المجلد محفوظة على GitHub ✓</b> حتى المفاتيح.${gen.length ? " الباقي ملفات تتولد تلقائياً، وقائمتها تحت." : ""}</div>`;
+    if (F.size > 2 * 1024 ** 3) h += `<div class="sy-note warn">الحجم <bdi dir="ltr">${fmtSize(F.size)}</bdi> كبير وبياخذ وقت. GitHub ينصح ما يتعدى المستودع 10 جيجا.</div>`;
     if (risky) h += `<div class="sy-note warn"><b>انتبه:</b> ${nFiles(risky)} ممكن نسختها على GitHub أحدث من جهازك${r.movedOn ? "، لأن المستودع تحدّث من مكان ثاني بعد آخر رفع من هنا" : ""}. تركتها بدون تحديد. اضغط على اسم الملف وشوف الفرق قبل ما تحدده.</div>`;
     h += `<div class="sy-sum"><div><b>${ch}</b>معدّل</div><div><b>${nw}</b>جديد على جهازك</div><div><b>${r.gone.length}</b>على GitHub فقط</div><div><b>${r.same.length}</b>متطابق</div></div>`;
     if (r.changes.length) h += `<details class="sy-sec" data-k="ch" open><summary>ملفات للرفع (${r.changes.length})</summary><div class="sy-all"><button type="button" class="linkbtn" data-act="all">تحديد الكل</button> · <button type="button" class="linkbtn" data-act="none">إلغاء التحديد</button></div>${syList("ch", r.changes, f =>
@@ -1744,12 +1902,12 @@ function renderSy(){
     if (r.gone.length){ const can = r.gone.filter(g => !g.elsewhere).length;
       h += `<details class="sy-sec" data-k="gone"><summary>موجودة على GitHub ومو على جهازك (${r.gone.length})</summary><p class="hint">تبقى محفوظة على GitHub ما لم تختر حذفها.</p>${can ? `<label class="check"><input type="checkbox" id="syDel" ${S.del ? "checked" : ""} ${dis}> احذف ${nFiles(can)} من GitHub مع الرفع (تبقى في سجل المستودع)</label>` : ""}${syList("gone", r.gone, g =>
       `<div class="sy-file"><button type="button" class="path" data-diff="${esc(g.path)}"><bdi dir="ltr">${esc(g.path)}</bdi></button>${g.elsewhere ? '<span class="bdg">انضاف من مكان ثاني</span>' : ""}<span class="sz" dir="ltr">${fmtSize(g.size||0)}</span></div>`)}</details>`; }
-    h += `<details class="sy-sec" data-k="skip" ${imp.length ? "open" : ""}><summary>غير مرفوعة (${r.skipped.length})</summary>${Object.keys(SKIPS).map(k => { const rows = r.skipped.filter(s => s.kind === k); if (!rows.length) return "";
-      const canInc = k === "ignored" || k === "build" || (k === "secret" && !isPub);
-      return `<p class="hint"><b>${SKIPS[k][0]} ${SKIPS[k][1]}:</b> ${k === "secret" && isPub ? "المستودع عام، فما أرفعها له أبداً. انسخها في مكان آمن." : SKIPS[k][2]}</p>${syList("sk-" + k, rows, s =>
-        `<div class="sy-file">${canInc ? `<input type="checkbox" data-inc="${esc(s.path)}" aria-label="إضافة ${esc(s.path)} للرفع" ${dis}>` : ""}<span class="path"><bdi dir="ltr">${esc(s.path)}${s.dir ? "/" : ""}</bdi></span>${s.size ? `<span class="sz" dir="ltr">${fmtSize(s.size)}</span>` : ""}</div>`)}`; }).join("")}
-      ${(src.include||[]).length ? `<p class="hint">أضفتها للرفع سابقاً: ${src.include.map(x => `<bdi dir="ltr">${esc(x)}</bdi> <button type="button" class="linkbtn" data-uninc="${esc(x)}" ${dis}>إلغاء</button>`).join("، ")}</p>` : ""}
-      <p class="hint" style="padding-bottom:10px">اختصارات ويندوز (<bdi dir="ltr">.lnk .url</bdi>) والمجلدات الفاضية ما تظهر هنا، لأن المتصفح أو GitHub ما يدعمها.${r.hidden.length ? ` على GitHub منها ${nFiles(r.hidden.length)}، وما ألمسها.` : ""}</p></details>`;
+    const wait = new Set(F.pending.map(f => f.root).filter(Boolean));
+    if (r.extra.length && !F.pub) h += `<details class="sy-sec" data-k="kept" open><summary>محفوظة في النسخة الكاملة فقط (${r.extra.length})</summary><p class="hint">تنرفع لفرع منفصل اسمه <bdi dir="ltr">${FULL}</bdi> في نفس المستودع الخاص، وترجع لك مع «تنزيل النسخة الكاملة». لا تحوّل المستودع إلى عام لأن فيه مفاتيحك.</p>${Object.keys(KEPT).map(k => { const rows = r.extra.filter(x => x.kind === k); if (!rows.length) return "";
+      return `<p class="hint"><b>${KEPT[k][0]} ${KEPT[k][1]}</b></p>${syList("kp-" + k, rows, x => `<div class="sy-file">${k === "gen" ? `<input type="checkbox" checked data-inc="${esc(x.path)}" aria-label="حفظ ${esc(x.path)}" ${dis}>` : ""}<span class="path"><bdi dir="ltr">${esc(x.path)}${x.dir ? "/" : ""}</bdi></span><span class="bdg ${wait.has(x.path) ? "new" : ""}">${wait.has(x.path) ? "بينرفع" : "مرفوع"}</span><span class="sz" dir="ltr">${fmtSize(x.size)}</span></div>`)}`; }).join("")}</details>`;
+    if (bad.length) h += `<details class="sy-sec" data-k="bad" open><summary>⚠️ ما قدرت أقرأها (${bad.length})</summary><p class="hint">يمكن مفتوحة في برنامج ثاني. اقفله وقارن مرة ثانية.</p>${syList("bad", bad, s => `<div class="sy-file"><span class="path"><bdi dir="ltr">${esc(s.path)}${s.dir ? "/" : ""}</bdi></span></div>`)}</details>`;
+    h += `<details class="sy-sec" data-k="gen"><summary>♻️ تتولد تلقائياً وما تنرفع (${gen.length})</summary><p class="hint">مكتبات وناتج بناء وملفات مؤقتة يعيد البرنامج إنشاءها.${F.pub ? "" : " إذا فيها شي تبغاه، حدّده وينحفظ في النسخة الكاملة."}</p>${syList("gen", gen, s => `<div class="sy-file">${F.pub ? "" : `<input type="checkbox" data-inc="${esc(s.path)}" aria-label="حفظ ${esc(s.path)}" ${dis}>`}<span class="path"><bdi dir="ltr">${esc(s.path)}${s.dir ? "/" : ""}</bdi></span>${s.size ? `<span class="sz" dir="ltr">${fmtSize(s.size)}</span>` : ""}</div>`)}
+      <p class="hint" style="padding-bottom:10px">اختصارات ويندوز (<bdi dir="ltr">.lnk .url</bdi>) المتصفح ما يوريها للصفحة، فما تنرفع.</p></details>`;
   }
   const body = $("#syBody"), top = body.scrollTop, was = r && S.shown === r ? [...body.querySelectorAll("details")].map(d => [d.dataset.k, d.open]) : [];
   body.innerHTML = h; S.shown = r;
@@ -1758,11 +1916,11 @@ function renderSy(){
   renderSyFoot();
 }
 function renderSyFoot(){
-  const r = S.res, foot = $("#syFoot"); if (!r || S.busy === "compare" || (!r.changes.length && !r.gone.some(g => !g.elsewhere))){ foot.innerHTML = upKey && !S.busy ? `<button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع من هذا الجهاز</button>` : ""; return; }
-  const src = sySrc(), n = r.changes.filter(f => S.sel.has(f.path)), d = syDels().length, pub = !r.remote.missing && !r.remote.private;
-  const label = n.length || d ? [n.length ? "رفع " + nFiles(n.length) : "", d ? "حذف " + nFiles(d) : ""].filter(Boolean).join(" و") : "رفع";
-  foot.innerHTML = `<span class="hint">${pub ? `<label class="check"><input type="checkbox" id="syPub" ${S.pub ? "checked" : ""}> فاهم أن المستودع عام والكل يقدر يشوف الملفات</label>` : `<bdi dir="ltr">${fmtSize(n.reduce((s, f) => s + f.size, 0))}</bdi> إلى مستودع خاص 🔒`}${upKey ? ` · <button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع</button>` : ""}</span>
-    <button type="button" class="btn primary" data-act="upload" ${S.busy || !(n.length || d) || (pub && !S.pub) ? "disabled" : ""}>${ICONS.upload} ${esc(src.repo ? label : "إنشاء المستودع و" + label)}</button>`;
+  const r = S.res, foot = $("#syFoot"); if (!r || S.busy === "compare" || (!r.changes.length && !r.gone.some(g => !g.elsewhere) && !r.full.pending.length && !r.full.drop.length)){ foot.innerHTML = upKey && !S.busy ? `<button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع من هذا الجهاز</button>` : ""; return; }
+  const src = sySrc(), n = r.changes.filter(f => S.sel.has(f.path)), d = syDels().length, pub = r.full.pub, full = r.full.pending.length + (r.full.drop||[]).length;
+  const label = [full && n.length === r.changes.length ? "رفع كل شي" : n.length ? "رفع " + nFiles(n.length) + (full ? " والنسخة الكاملة" : "") : full ? "رفع النسخة الكاملة" : "", d ? "حذف " + nFiles(d) : ""].filter(Boolean).join(" و") || "رفع";
+  foot.innerHTML = `<span class="hint">${pub ? `<label class="check"><input type="checkbox" id="syPub" ${S.pub ? "checked" : ""}> فاهم أن المستودع عام والكل يقدر يشوف الملفات</label>` : `<bdi dir="ltr">${fmtSize(n.reduce((s, f) => s + f.size, 0) + (r.full.size||0))}</bdi> إلى مستودع خاص 🔒`}${upKey ? ` · <button type="button" class="linkbtn" data-act="rmkey">حذف مفتاح الرفع</button>` : ""}</span>
+    <button type="button" class="btn primary" data-act="upload" ${S.busy || !(n.length || d || full) || (pub && !S.pub) ? "disabled" : ""}>${ICONS.upload} ${esc(src.repo ? label : "إنشاء المستودع و" + label)}</button>`;
 }
 async function showDiff(btn, path){
   const row = btn.closest(".sy-file"), open = row.nextElementSibling;
@@ -1784,18 +1942,23 @@ $("#syBody").addEventListener("click", async e => {
   if (b.dataset.more){ S.more[b.dataset.more] = (S.more[b.dataset.more] || 150) + 500; return renderSy(); }
   if (S.busy) return;
   if (b.dataset.src) return pickSource(b.dataset.src);
-  if (b.dataset.uninc){ src.include = src.include.filter(x => x !== b.dataset.uninc); save(); return runCompare(); }
   if (a === "folder") return chooseFolder();
   if (a === "compare") return runCompare();
   if (a === "all" || a === "none"){ S.sel = new Set(a === "all" ? S.res.changes.map(f => f.path) : []); return renderSy(); }
   if (a === "addsrc"){ const s = newSource("", suggestName(p)); p.sources.push(s); return pickSource(s.id); }
+  if (a === "priv"){ if (p.sources.some(s => s !== src && !s.repo)) return pickSource(p.sources.find(s => !s.repo).id); src.repo = ""; src.last = null; src.newName = suggestName(p, S.dir && S.dir.name); S.base = {}; await idb.set(src.id, { handle:S.dir }); save(); render(); return S.dir ? runCompare() : renderSy(); }
+  if (a === "dl"){
+    S.busy = "zip"; S.err = ""; S.zip = null; S.prog = null; renderSy(); const me = S;
+    try{ me.zip = await downloadFull(src.repo) || null; }catch(e){ me.err = e.message; }
+    me.busy = ""; if (S === me) renderSy(); return;
+  }
   if (a === "rmsrc"){ p.sources = p.sources.filter(s => s.id !== src.id); save(); render(); return pickSource(p.sources[0].id); }
 });
 $("#syBody").addEventListener("change", e => {
   const t = e.target, src = sySrc();
   if (t.dataset.pick){ if (t.checked) S.sel.add(t.dataset.pick); else S.sel.delete(t.dataset.pick); renderSyFoot(); }
   else if (t.id === "syDel"){ S.del = t.checked; renderSyFoot(); }
-  else if (t.dataset.inc){ src.include = [...new Set((src.include||[]).concat(t.dataset.inc))]; save(); runCompare(); }
+  else if (t.dataset.inc){ src.include = (src.include||[]).filter(x => x !== t.dataset.inc).concat(t.checked ? t.dataset.inc : []); save(); runCompare(); }
   else if (t.id === "syName"){ src.newName = t.value.trim(); }
   else if (t.id === "syRepo"){
     const p = syP();
@@ -1820,7 +1983,7 @@ $("#syFoot").addEventListener("click", e => {
   if (b.dataset.act === "upload") runUpload();
   if (b.dataset.act === "rmkey" && !S.busy){ upKey = ""; LS.del("pd.upkey"); renderSy(); }
 });
-function closeSync(){ if (S && S.busy === "upload") return; $("#dlgSync").close(); S = null; render(); }
+function closeSync(){ if (S && (S.busy === "upload" || S.busy === "zip")) return; $("#dlgSync").close(); S = null; render(); }
 $("#syClose").onclick = closeSync;
 $("#dlgSync").addEventListener("cancel", e => { e.preventDefault(); closeSync(); });
 window.addEventListener("beforeunload", e => { if (S && S.busy === "upload") e.preventDefault(); });
