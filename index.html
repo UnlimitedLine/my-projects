@@ -587,10 +587,11 @@ function normalize(){
 }
 
 /* ---------- GitHub API ---------- */
-async function gh(path, opts = {}){
+async function gh(path, opts = {}, again = true){
   const r = await fetch("https://api.github.com" + path, Object.assign({}, opts, {
     headers: Object.assign({ "Accept":"application/vnd.github+json", "Authorization":"Bearer " + token, "X-GitHub-Api-Version":"2022-11-28" }, opts.body ? { "Content-Type":"application/json" } : {})
   }));
+  if (r.status === 401 && again){ await new Promise(ok => setTimeout(ok, 1500)); return gh(path, opts, false); }
   if (!r.ok){ const e = new Error(r.status === 401 ? "مفتاح GitHub غير صالح أو منتهي." : r.status === 403 || r.status === 404 ? "المفتاح ما عنده الصلاحية المطلوبة." : "GitHub رد بخطأ " + r.status); e.status = r.status; throw e; }
   return r.status === 204 ? null : r.json();
 }
@@ -1315,6 +1316,8 @@ async function ghs(path, opts = {}){
       syProg(`GitHub طلب انتظار ${Math.ceil(wait/1000)} ثانية، وبكمّل تلقائياً…`); await sleep(wait + 500); continue;
     }
     if (r.status >= 500 && tryN < 3 && !opts.once){ await sleep(2000 * (tryN + 1)); continue; }
+    // GitHub now and then refuses a good key for a moment, and a refused call did nothing, so ask again before calling the key bad
+    if (r.status === 401 && tryN < 2){ await sleep(1500 * (tryN + 1)); continue; }
     const e = new Error(m || "GitHub رد بخطأ " + r.status); e.status = r.status;
     if (r.status === 401){
       if (usedUpKey){ upKey = ""; LS.del("pd.upkey"); e.needKey = true; e.message = "مفتاح الرفع انتهى أو انحذف."; }
